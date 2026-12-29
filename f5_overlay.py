@@ -34,6 +34,8 @@ import zlib
 import ctypes.wintypes as wt
 import logging
 import logging.handlers
+import queue
+import traceback
 import math
 import os
 import re
@@ -47,8 +49,31 @@ import time
 # F5 constants (RVAs inside mhfo.dll)
 # ----------------------------------------------------------------------------------------------
 TARGET_PROC = "mhf.exe"
-ARRAY_PTR_RVAS = (0x51E3378, 0x5725978)
+ARRAY_PTR_RVAS = (0x51E3378, 0x5725978)   # old guesses, only used if the pointer below is empty
+ARRAY_BASE_RVA = 0x57AEE88                # the game's own pointer to slot 0 of the monster array (allocated per quest)
+# Generated data next to this script: per monster the action codes the game uses for each status, its trip actions,
+# part names, stagger counts and hit-zone names
+TRIP_LEARNED_FILE = "f5_trip_lengths.json"
 STRIDE = 0xD80
+# Hit-zone data, found by comparing Relial's G1 get_hzv_info / get_hzvs with the same code in the F5 mhfo.dll:
+#   HitzoneInfo array of a monster id: pointer stored at mhfo.dll + HZ_INFO_RVA + id * 0x28 (0x28-byte entries, ended by 0xFFFF)
+#   values: 40 entries of 0x5A bytes at mhfo.dll + HZ_VALUES_RVA; entry byte 0 = monster id, u16 at +2 = the u16 at monster +0xC;
+#   the values of hit-zone index n are the 10 bytes at entry + (n + 2) * 10: unk, cut, impact, shot, fire, water, ice, thunder, dragon, stun
+HZ_INFO_RVA, HZ_INFO_STRIDE = 0xB9ED88, 0x28
+HZ_VALUES_RVA, HZ_VALUES_N, HZ_VALUES_SIZE = 0x51C0D18, 40, 0x5A
+# normal values (no live entry): block = [[ [[mhfo+HZ_Q_RVA]+0x4C] sbyte at +0x5C + id*0x2F ] of [[mhfo+HZ_ROOT_RVA]+0x17C]] dword at index*4+0xC,
+# row = block + (form * 7 + hzv_idx) * 10 with form = signed byte at monster +0xC2F (0 normal, 1 = second table, e.g. enraged)
+HZ_Q_RVA, HZ_ROOT_RVA, HZ_FORM_OFF = 0x54ED748, 0x546C570, 0xC2F
+HZ_CHECK1_OFF, HZ_CHECK3_OFF = 0xC54, 0xB40          # monster fields Relial's filter reads (G1)
+# Part names: the game has none (Relial's viewer lets you type them). They are kept in f5_part_names.json next to the ini and can be
+# edited while the overlay runs. Shogun is prefilled: 0-2 and 7 from the hit-zone groups of the MHFU chart, the claws from the
+# flinch-bar resets at your break times (part 6 at 0:52 = right claw, part 5 at 2:11 = left claw), the legs share one group.
+PART_NAMES_FILE = "f5_part_names.json"
+DEFAULT_PART_NAMES = {
+    "67": {"monster": "Shogun Ceanataur", "parts": {"0": "Head", "1": "Body", "2": "Shell", "3": "Leg 1", "4": "Leg 2",
+                                                      "5": "Left claw", "6": "Right claw", "7": "Arms"}},
+}
+HZ_COLUMNS = ("Part", "Hzv", "Count", "Health", "Cut", "Impact", "Shot", "Fire", "Water", "Ice", "Thunder", "Dragon", "Stun")
 # Status build-up offsets inside a monster struct. Taken from Relial's mhfz-monster-viewer for the G1 client, whose
 # monster struct (size 0xD80, HP at 0x614 / 0x6AC) matches F5. NOT yet confirmed on F5: check with the log.
 STATUS_DEFS = [   # key, label, threshold offset, current offset, colour
@@ -61,8 +86,27 @@ STATUS_DEFS = [   # key, label, threshold offset, current offset, colour
 # Trip length per (monster id, animation state at +0x838): measured full-length trips (shorter ones were interrupted by hits).
 # Pink Rathian (id 37): states 0x504 and 0x1004 both last 8.0 s. Unknown monsters show 'Trip +Ns' (counting up) and the log
 # gets STATE838 lines so more rows can be added here.
+# seen in hunt logs (the Hypnoc's falls last about 7.3 - 7.9 s, not the 4.9 s of the one animation); the other two Hypnocs
+# share the skeleton and are assumed to behave the same
+TRIP_SEEN = {(74, 0x504): 7.9, (74, 0x604): 7.9, (78, 0x504): 7.9, (78, 0x604): 7.9, (82, 0x504): 7.9, (82, 0x604): 7.9}
 TRIP_TAIL = 1.7        # seconds between the end of the +0x8 count-up and the end of the trip animation (measured: 1.6-2.0)
-TRIP_STATES = {(37, 0x504): 8.0, (37, 0x1004): 8.0}
+TRIP_STATES = {(37, 0x504): 8.0, (37, 0x1004): 8.0,
+               # measured in the atlas log of 2026-12-22 (time the animation state lasted, full trips only):
+               (1, 0x1004): 7.5, (1, 0x504): 6.6, (40, 0x504): 8.1, (76, 0x604): 6.9, (76, 0x504): 7.2,
+               (75, 0x1704): 5.74, (75, 0x504): 5.72}
+# computed from the trip code and the animation lengths (see Trip_Times.md) for monsters not measured yet
+for _k, _v in {(6, 0x504): 7.43, (6, 0x604): 7.43, (8, 0x504): 5.73, (8, 0x1404): 5.73, (11, 0x504): 7.43, (11, 0x1004): 7.43, (14, 0x504): 7.43, (14, 0x1004): 7.43, (15, 0x404): 7.43, (15, 0x504): 7.43, (17, 0x504): 8.33, (17, 0x604): 8.33, (20, 0x504): 7.43, (20, 0x604): 7.43, (21, 0x504): 5.73, (21, 0x1704): 5.73, (22, 0x504): 8.33, (22, 0x604): 8.33, (26, 0x504): 7.43, (26, 0x1004): 7.43, (38, 0x504): 7.43, (38, 0x604): 7.43, (39, 0x504): 7.43, (39, 0x604): 7.43, (40, 0x604): 7.43, (41, 0x504): 7.43, (41, 0x1004): 7.43, (42, 0x504): 7.43, (42, 0x1004): 7.43, (43, 0x504): 7.43, (43, 0x1004): 7.43, (44, 0x504): 7.43, (44, 0x1004): 7.43, (45, 0x404): 7.43, (45, 0x504): 7.43, (46, 0x504): 5.73, (46, 0x1704): 5.73, (47, 0x504): 8.33, (47, 0x604): 8.33, (49, 0x504): 7.43, (49, 0x1004): 7.43, (55, 0x504): 3.97, (74, 0x504): 4.87, (74, 0x604): 4.87, (77, 0x504): 9.67, (77, 0x604): 9.63, (78, 0x504): 4.83, (78, 0x604): 4.83, (79, 0x504): 5.73, (79, 0x1704): 5.73, (80, 0x504): 7.43, (80, 0x1004): 7.43, (81, 0x504): 7.43, (81, 0x1004): 7.43, (82, 0x504): 4.9, (82, 0x604): 4.9, (89, 0x504): 5.07, (89, 0x604): 5.07, (90, 0x504): 7.43, (90, 0x1004): 7.43, (94, 0x504): 5.07, (94, 0x604): 5.07, (95, 0x504): 4.77, (95, 0x604): 4.77, (96, 0x504): 4.7, (96, 0x604): 4.7, (100, 0x504): 8.47, (100, 0x1004): 7.43, (104, 0xC04): 3.97, (104, 0xD04): 3.97, (104, 0xE04): 7.87, (104, 0xF04): 7.87, (106, 0x504): 9.63, (106, 0x604): 9.63}.items():
+    TRIP_STATES.setdefault(_k, _v)
+# Status lengths in seconds measured from the logs (flag set -> flag cleared, or build-up at threshold -> reset), used when the
+# game has no countdown the overlay can read. A user value in the ini / overrides still wins.
+#   Basarios (22) sleep: 65.7 s and 65.6 s.  Berukyurosu (85) stun: 8.6, 8.7, 8.6, 8.6 s (+0x8 stays 300 all fight, so no
+#   hold counter exists; the stun is told by the build-up reaching its threshold or the stun flag 0x10 at +0x893)
+# falls of the monsters that do not use the 4 s struggle counter: always timed from this table (or from what was measured)
+FIXED_TRIPS = {(33, 0x204): 5.2, (48, 0x204): 7.53, (48, 0x304): 7.53, (51, 0x204): 6.2, (51, 0x304): 6.2, (52, 0x204): 6.2, (52, 0x304): 6.2, (53, 0x204): 6.2, (53, 0x304): 6.2, (54, 0x304): 7.1, (55, 0x204): 3.97, (55, 0x304): 3.97, (55, 0x404): 3.97, (55, 0x504): 3.97, (59, 0x304): 10.63, (60, 0x304): 7.1, (64, 0x304): 7.1, (65, 0x304): 7.1, (67, 0x204): 9.53, (67, 0x304): 9.53, (83, 0xB04): 5.23, (84, 0xB04): 5.3, (91, 0x204): 6.63, (92, 0x204): 6.63, (99, 0x304): 7.07, (101, 0x204): 5.4, (101, 0x304): 5.4, (103, 0x204): 22.67, (103, 0x304): 18.93, (105, 0x204): 10.77, (105, 0x304): 8.73}
+for _k, _v in FIXED_TRIPS.items():
+    TRIP_STATES.setdefault(_k, _v)
+STATUS_SECONDS = {(22, "sleep"): 65.6, (85, "stun"): 8.6}
+STUN_BY_BUILDUP = {85}      # monsters whose stun cannot be read from the +0x8 hold counter
 OFF_PART_HP, PART_SLOTS = 0x358, 24     # part health: i16 at +0x358 + 8 * part index (Relial monster viewer, G1)
 OFF_POISON_DUR, OFF_ATK, OFF_DEF = 0x890, 0x898, 0x89C
 # Found by reading mhfo.dll (sleep / para application code): byte at +0x893 holds the state flags of the monster:
@@ -80,10 +124,23 @@ TIMER_REMAIN_RVA = 0x54ECA20       # frames left; the quest limit (u32, frames) 
 TIMER_ELAPSED_RVA = 0x4B31A78      # frames since the quest started (the same value !timer prints as (1658f))
 # Quest-end return countdown (60 s or less): found as a value that mirrors the quest time during the quest and
 # then jumps to 1800 frames and counts down. A heap object whose pointer sits at a fixed place in mhfo.dll.
-VERSION = "v33"
+VERSION = "v1.5"
 HUD_PTR_RVA, HUD_TIMER_OFF = 0x546C58C, 0x538     # confirmed with f5_timer_finder.py --return: [mhfo+0x546C58C]+0x538 counts 1800 -> 0
 RETURN_MAX_FRAMES = 5400            # 3 minutes: bigger values are not a return countdown
-HOLD_SECONDS = 5.0          # keep the last good monster list this long when a read comes back empty
+# The game's quest state object (mhfo.dll, the quest state machine at +0x3F07B0): byte 0 = phase (1 = quest), byte 1 =
+# step, u32 +0x10 = that step's countdown in frames. Step 6 of phase 1 is the return countdown the screen shows: the game
+# loads it with 600 (20 s), 1800 (60 s) or 300 (10 s) and leaves the quest when it reaches 0. Step 5 before it is the
+# 5 s "quest over" pause, which is not shown.
+QUEST_STATE_RVA = 0x54ED748
+# The game scrambles these two pointers (XOR with a key it renews every frame) for most of each frame and restores them
+# afterwards, so a read may see either form: both are tried and the content decides which one is real.
+QUEST_STATE_KEY_RVA = 0x51EB160
+ARRAY_KEY_RVA = 0x51EB158
+QUEST_DATA_RVA = 0xB61720               # what [quest state + 0x4C] is set to when the game creates the object
+IN_QUEST_OFF_DELAY = 1.0                # seconds "not in a quest" must last before the overlay hides
+QUEST_RETURN_STEP = 6
+CLOCK_IDLE_SECONDS = 10.0           # quest clock unchanged this long = not in a quest (area changes are shorter)
+HOLD_SECONDS = 1.0          # keep the last good monster list this long when a read comes back empty
 MAX_SLOTS = 40
 TABLE_RVA = 0x57D9AEE
 KEY_RVA = 0xC6F714
@@ -367,7 +424,7 @@ SCHEMA = [
      "show the quest time above the monsters (read from the game, 30 frames = 1 second)"),
     ("General", "show_return_timer", "show_return_timer", "true", "bool",
      "after a quest: show the return countdown (60 seconds, or shorter in some quests) instead of the quest time"),
-    ("General", "timer_without_monsters", "timer_always", "false", "bool",
+    ("General", "timer_without_monsters_v43", "timer_always", "true", "bool",
      "show the quest timer on its own, even when no (large) monster is present (only while a quest is running)"),
     ("General", "capture_skip_untrappable", "capture_skip_untrappable", "true", "bool",
      "never show the capture state for monsters that cannot be trapped / captured (elder dragons, list below)"),
@@ -405,13 +462,18 @@ SCHEMA = [
     ("General", "clear_screen", "clear_screen", "true", "bool",
      "clear this console window after every menu command so you never have to scroll"),
     ("General", "menu_mode", "menu_mode", "pages", "pages|all",
-     "console menu: pages (10 commands per page) or all (every option in one list; key 0 switches)"),
+     "console menu: pages (grouped pages) or all (every option in one list; key 0 switches)"),
     ("General", "banner", "banner", "true", "bool", "text art title above the menu"),
     ("General", "show_messages", "show_messages", "true", "bool",
      "show the game status messages in the console ([waiting for mhf.exe], [game running, no quest], [ok] and the status line of the menu)"),
 
     ("Layout", None, None, None, None,
      "x and y: position as percent of the game window. x = 100, y = 0 is the top-right corner."),
+    ("Layout", "large_view", "large_view", "all", "all|one",
+     "several large monsters: all = statuses, parts and hit-zone tables of all of them; one = of one at a time, "
+     "switched with the cycle key (name, HP and bar stay visible for every monster)"),
+    ("Layout", "cycle_key", "cycle_key", "F8", "str",
+     "key that shows the next monster when large_view = one, for example F8, Ctrl+Tab, Alt+N"),
     ("Layout", "preset", "preset", "custom", "|".join(PRESETS_LIST_STR),
      "custom = use x and y below. left-center = Lvdew's original place (left side, centered on height). "
      "Others: top-left, top-right, bottom-left, bottom-right, right-center"),
@@ -498,9 +560,13 @@ SCHEMA = [
      "show the pitfall hold time left as 'Pitfall 14s' (counter at +0xC32, its start value is the real hold length)"),
     ("Status", "shock_timer", "st_shock_timer", "true", "bool",
      "show the shock trap hold time left as 'Shock 6s' (counter at +0x8, 240 frames = 8 s on the Rathian)"),
+    ("Status", "rage_meter", "st_rage_meter", "true", "bool",
+     "while a monster is calm, show its rage build-up and threshold: 'Rage 120/300'"),
     ("Status", "parts", "show_parts", "false", "bool",
-     "EXPERIMENTAL: list the break-part health values stored in the monster (+0x358 + 8 per part, parts with a value above 0), "
-     "as 'Parts 0:120 3:80'. Part names are not known, only the numbers"),
+     "list the breakable parts by name with their part health and staggers done / needed for the break: "
+     "'Head 200 (1/2)'"),
+    ("Status", "broken_part_health", "broken_hp", "false", "bool",
+     "broken / cut parts keep showing their health and the total stagger count ('Head 150 (x3)') instead of 'BROKEN'"),
     ("Status", "names", "st_names", "true", "bool",
      "show the status names (Poison, Para, Enrage ...). Off = only the icon and the numbers; a name is only hidden on lines "
      "that have an icon, so with icons off the names stay"),
@@ -547,6 +613,8 @@ SCHEMA = [
     ("Launch", None, None, None, None,
      "Start the game together with this overlay. Only happens when mhf.exe is not already running. "
      "NOTE: the password is stored here as plain text"),
+    ("Launch", "close_script_errors", "close_script_errors", "true", "bool",
+     "close the launcher's \"Script Error\" pop-up windows by itself"),
     ("Launch", "autostart", "autostart", "false", "bool", "start the game when this program starts"),
     ("Launch", "game_exe", "game_exe", "", "str", "full path of the game, for example D:\\Extra\\f5\\mhf.exe"),
     ("Launch", "username", "username", "", "str", "login name, typed into the launcher field for you"),
@@ -558,6 +626,13 @@ SCHEMA = [
      "fill = like Lvdew: fill in the launcher's fields and you press Login yourself. "
      "autolc = start the game with /AUTOLC username password (some launchers then pick server 2 instead of 1)"),
 
+    ("Hitzones", None, None, None, None,
+     "hit-zone table (like Relial's viewer): part number, hit-zone index, hit-zone count, part health and the values, read from the game"),
+    ("Hitzones", "table", "hz_table", "false", "bool", "show the hit-zone table of the large monsters (own small window)"),
+    ("Hitzones", "x", "hz_x", "99", "float:0:100", "position of the table window in percent of the game window (100 = right)"),
+    ("Hitzones", "y", "hz_y", "50", "float:0:100", None),
+    ("Hitzones", "text_size", "hz_size", "10", "int:6:40", "text size of the table"),
+    ("Hitzones", "opacity", "hz_opacity", "85", "int:20:100", "opacity of the table window in percent"),
     ("Debug", None, None, None, None,
      "A log file helps when something does not work. Off by default; also switchable with 'i' in the menu"),
     ("Debug", "log", "log", "false", "bool", "write the log file"),
@@ -573,7 +648,7 @@ SCHEMA = [
     ("Debug", "trace_file", "trace_file", "f5_overlay_trace.log", "str", "name of the trace file"),
     ("Debug", "log_level", "log_level", "info", "info|debug", "debug also logs every change of the monster list"),
 ]
-SECTION_ORDER = ["General", "Layout", "Lvdew", "Alexander", "Status", "Launch", "Debug"]
+SECTION_ORDER = ["General", "Layout", "Lvdew", "Alexander", "Status", "Launch", "Hitzones", "Debug"]
 
 
 def _tobool(v):
@@ -713,6 +788,76 @@ def s16(v):
     return v - 0x10000 if v & 0x8000 else v
 
 
+_MDATA = None
+
+
+def app_dir():
+    """Folder of the program: next to the exe when built with PyInstaller, else next to this script."""
+    return os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+
+
+def is_wine():
+    """True under Wine / Proton (Linux)."""
+    try:
+        ctypes.windll.ntdll.wine_get_version
+        return True
+    except Exception:
+        return False
+
+
+def monster_data(mid):
+    """Built-in facts about one monster id (see MONSTER_DATA_JSON at the end of the file), {} when unknown."""
+    global _MDATA
+    if _MDATA is None:
+        _MDATA = {}
+        for k, e in json.loads(MONSTER_DATA_JSON)["monsters"].items():
+            e["actions"] = {tuple(int(x) for x in a.split(",")): v for a, v in e.get("actions", {}).items()}
+            e["trip"] = set(e.get("trip", ()))
+            _MDATA[int(k)] = e
+    return _MDATA.get(mid, {})
+
+
+# the source table has Japanese text or nothing for these (58 / 72 = Yama Tsukami, 104 = the only zone without a part)
+PART_NAME_FIXES = {(58, 7): "Tentacle Break", (72, 7): "Tentacle Break", (104, 6): "Back Spines"}
+PART_BREAK_COLOR = "#8fd4ff"      # light blue: a part that can be broken or cut off (the rest only stagger)
+
+
+def part_name(mid, i):
+    """English name of part i of monster mid, "" when the source table has none ('', '-', '？')."""
+    db = monster_data(mid).get("parts") or []
+    name = str(db[i][0]).strip() if i < len(db) else ""
+    name = PART_NAME_FIXES.get((mid, i), name)
+    return "" if name in ("", "-", "?", "？") or not name.isascii() else name
+
+
+def part_items(m, keep_hp=False):
+    """[(text, colour)] for the breakable parts of one monster: name, part health, staggers done / needed."""
+    md = monster_data(m["id"])
+    db = md.get("parts")
+    if not db:
+        return [("Part%d %d" % (i, v), "#ffffff") for i, v in m["parts"] if 0 < v < 30000]
+    hp = dict(m["parts"])
+    count = m.get("stag") or ()
+    out = []
+    for i, (name, _tol, need, rage) in enumerate(db):
+        v = hp.get(i, 0)
+        n = count[i] if i < len(count) else 0
+        name = part_name(m["id"], i)
+        if not name:
+            if not n:
+                continue            # an unnamed table slot that was never staggered: nothing to show
+            name = "Part %d" % (i + 1)
+        if need and n >= need and keep_hp:      # broken: health and the running stagger count, for staggering
+            hp_ = " %d" % v if 0 < v < 30000 else ""
+            out.append(("%s%s (x%d)" % (name, hp_, n), "#ffffff"))
+        elif need and n >= need:
+            out.append(("%s BROKEN" % name, "#ff9a9a"))
+        elif 0 < v < 30000:
+            extra = " (%d/%d%s)" % (n, need, ", rage" if rage else "") if need else (" (x%d)" % n if n else "")
+            out.append(("%s %d%s" % (name, v, extra), PART_BREAK_COLOR if i in md.get("breakable", ()) else "#ffffff"))
+    return out
+
+
 def decode_hp(w614, w6ac, table, key):
     mask = (~table & 0xFFFF) ^ key ^ CONST
     return s16(ror16(w614, 5) ^ mask), s16(ror16(w6ac, 3) ^ mask)
@@ -848,7 +993,10 @@ def layout_lines(e, settings):
                 if k == name and i not in used:
                     row.append(i)
                     used.add(i)
-        lines.append(row)
+        if row and all(keys[i] == "parts" for i in row):
+            lines += [row[j:j + 4] for j in range(0, len(row), 4)]
+        else:
+            lines.append(row)
     rest = [i for i in range(n) if i not in used]
     if rest:
         if lines:
@@ -864,6 +1012,34 @@ def _icon_for(settings, name, running):
     if mode == "off" or (mode == "active" and not running):
         return None
     return name
+
+
+def pick_view(state, table, settings, index):
+    """Monsters in slot order; with large_view = one: (slot of the large monster shown in full, 'n/total'), else (None, "")."""
+    if settings.large_view != "one":
+        return None, ""
+    large = [m for m in state if table.get(m["id"], ("", 0, 0, 1))[3] and m["max"] > 5]
+    if len(large) < 2:
+        return None, ""
+    alive = [m for m in large if m["cur"] > 0] or large          # dead monsters are skipped while others live
+    alive.sort(key=lambda m: m["slot"])
+    i = index % len(alive)
+    return alive[i]["slot"], "%d/%d" % (i + 1, len(alive))
+
+
+def apply_view(entries, state, table, settings, index):
+    """large_view = one: only the selected monster keeps statuses, parts and multipliers. Returns the state for the tables."""
+    slot, tag = pick_view(state, table, settings, index)
+    if slot is None:
+        return state
+    for e in entries:
+        if not e["large"]:
+            continue
+        if e["slot"] == slot:
+            e["name"] = "> " + e["name"] + "  " + tag
+        else:
+            e["status"], e["st_icons"], e["st_keys"], e["mult"] = [], [], [], ""
+    return [m for m in state if m["slot"] == slot]
 
 
 def build_entries(monsters_state, table, settings):
@@ -885,7 +1061,7 @@ def build_entries(monsters_state, table, settings):
             in_range = False                    # tranquilizer threshold is 0: this monster cannot be captured
         low = (hi == 0 and settings.low_hp_percent > 0 and bool(is_large)
                and pct_exact <= settings.low_hp_percent)
-        e = {"id": m["id"], "name": name, "large": bool(is_large), "cur": cur, "max": mx,
+        e = {"id": m["id"], "slot": m.get("slot"), "name": name, "large": bool(is_large), "cur": cur, "max": mx,
              "pct": math.ceil(pct_exact), "frac": frac, "lo": lo, "hi": hi,
              "size": m.get("size") if is_large else None,
              "crown": get_crown(m.get("size"), m["id"], name, settings) if is_large else "",
@@ -902,9 +1078,17 @@ def build_entries(monsters_state, table, settings):
                         continue
                     v = (m.get("st") or {}).get(key)
                     colr = getattr(settings, "st_%s_color" % key)
-                    a_ = (m.get("act") or {}).get(key) if key in ("sleep", "para", "stun") else None
-                    if a_ is not None and not (settings.st_active_timers and getattr(settings, "st_%s_timer" % key)):
+                    a_ = (m.get("act") or {}).get(key) if key in ("sleep", "para", "stun", "tranq") else None
+                    if a_ is not None and not (settings.st_active_timers and getattr(settings, "st_%s_timer" % key, True)):
                         a_ = None
+                    if not v and a_ is not None:
+                        v = (0, 0)
+                    if v == (0, 0) and a_ is not None:        # no build-up data: name and time only
+                        ic_ = _icon_for(settings, "capture" if key == "tranq" else key, True)
+                        e["status"].append(((_nm(settings, label, ic_, True) + act_text(a_)).lstrip(), colr))
+                        e["st_icons"].append(ic_)
+                        e["st_keys"].append(key)
+                        continue
                     if v and (show_all or v[0] > 0 or a_ is not None):
                         extra = ""
                         if key == "poison" and m.get("pdur"):
@@ -913,7 +1097,7 @@ def build_entries(monsters_state, table, settings):
                             extra = act_text(a_)
                         running = (bool(m.get("pdur")) if key == "poison" else
                                    bool(m.get("f893", 0) & 0x01) if key == "tranq" else
-                                   (m.get("act") or {}).get(key) is not None)
+                                   a_ is not None)
                         ic_ = _icon_for(settings, "capture" if key == "tranq" else key, running)
                         e["status"].append((f"{_nm(settings, label, ic_)}{v[0]}/{v[1]}{pct_text(v, settings)}{extra}", colr))
                         e["st_icons"].append(ic_)
@@ -929,7 +1113,8 @@ def build_entries(monsters_state, table, settings):
             tr_ = m.get("trip")
             if tr_ is not None and settings.st_active_timers and settings.st_trip_timer:
                 ic_ = _icon_for(settings, "trip", True)
-                e["status"].append(("%s%ds" % (_nm(settings, "Trip", ic_), math.ceil(tr_)), settings.st_trap_color))
+                e["status"].append(("%s%ds" % (_nm(settings, "Trip", ic_), math.ceil(tr_)),
+                                    settings.st_trap_color))
                 e["st_icons"].append(ic_)
                 e["st_keys"].append("trip")
             tu_ = m.get("trip_up")
@@ -956,10 +1141,16 @@ def build_entries(monsters_state, table, settings):
                 e["status"].append(("%s%ds" % (_nm(settings, "Flash", ic_), math.ceil(fl)), settings.st_flash_color))
                 e["st_icons"].append(ic_)
                 e["st_keys"].append("flash")
+            rg = m.get("rage")
+            if rg is not None and settings.st_rage_meter and (m.get("act") or {}).get("enrage") is None and rg[0] > 0:
+                ic_ = _icon_for(settings, "rage", False)
+                e["status"].append(("%s%d/%d%s" % (_nm(settings, "Rage", ic_), rg[0], rg[1], pct_text(rg, settings)),
+                                    settings.st_enrage_color))
+                e["st_icons"].append(ic_)
+                e["st_keys"].append("enrage")
             if settings.show_parts and m.get("parts"):
-                pl = ["%d:%d" % (i, v) for i, v in m["parts"] if 0 < v < 30000]
-                if pl:
-                    e["status"].append(("Parts " + " ".join(pl), "#ffffff"))
+                for txt, colr in part_items(m, settings.broken_hp):
+                    e["status"].append((txt, colr))
                     e["st_icons"].append(None)
                     e["st_keys"].append("parts")
             if settings.show_multipliers and atk is not None and dfn is not None:
@@ -1262,7 +1453,7 @@ class Game:
         def cb(hwnd, _):
             pid = wt.DWORD()
             u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value == self.pid and u32.IsWindowVisible(hwnd):
+            if pid.value == self.pid and u32.IsWindowVisible(hwnd) and not is_script_error(hwnd):
                 r = wt.RECT()
                 u32.GetClientRect(hwnd, ctypes.byref(r))
                 if r.right > 200 and r.bottom > 150:
@@ -1531,6 +1722,43 @@ def fill_launcher(s, stop_after=90.0):
     return False
 
 
+def _title_of(h):
+    buf = ctypes.create_unicode_buffer(128)
+    u32.GetWindowTextW(h, buf, 128)
+    return buf.value
+
+
+def is_script_error(h):
+    """The "Script Error" pop-up of the launcher's built-in web page (its old Internet Explorer engine cannot run the
+    server site's scripts)."""
+    return _title_of(h).strip().lower() == "script error"
+
+
+def close_script_errors():
+    """Close every script-error pop-up that belongs to the game process. Returns how many were asked to close."""
+    pids = set(find_pids(TARGET_PROC))
+    if not pids:
+        return 0
+    n = 0
+    for h in _windows_of(pids):
+        if is_script_error(h):
+            u32.PostMessageW(h, 0x0010, 0, 0)          # WM_CLOSE, the same as the X button
+            log.info("Closed a launcher script-error window (0x%X, %s)", h, _class_of(h))
+            n += 1
+    return n
+
+
+def popup_watcher(settings, stop=None):
+    """Background thread: keeps the launcher's pop-ups away while the setting is on."""
+    while stop is None or not stop.is_set():
+        try:
+            if settings.close_script_errors:
+                close_script_errors()
+        except Exception:
+            log.exception("Pop-up watcher")
+        time.sleep(0.4)
+
+
 def start_game(s, force=False):
     """Start the game if mhf.exe is not running yet. Returns a message for the menu."""
     if os.name != "nt":
@@ -1577,6 +1805,344 @@ def status_overrides(settings):
     return cache[1]
 
 
+# ----------------------------------------------------------------------------------------------
+# Atlas: finds out where the game really keeps things. While you hunt it writes f5_atlas.log (send that file) and learns
+# STABLE pointer chains  mhfo.dll + ROOT -> [ptr] + off -> [ptr] + off ... -> value  for the monster array and the return
+# countdown, remembered in f5_chains.json and used by the overlay as extra (validated) candidates next time.
+# Needs numpy for the chain search (pip install numpy); without it only the log is written. Off: --no-atlas.
+# ----------------------------------------------------------------------------------------------
+ATLAS_LOG, ATLAS_DB = "f5_atlas.log", "f5_chains.json"
+
+
+class _AtlasMem:
+    def __init__(self, g):
+        self.g, self.module = g, g.mhfo
+
+    def read(self, a, n):
+        return self.g.read(a, n)
+
+    def regions(self):
+        return self.g.writable_regions(max_region=256 << 20, max_total=700 << 20)
+
+
+def _atlas_u32(mem, a):
+    d = mem.read(a, 4)
+    return struct.unpack("<I", d)[0] if d and len(d) == 4 else None
+
+
+def atlas_eval(mem, ch):
+    """address a chain leads to now, or None:  a = base + root; for o in offs: a = [a] + o"""
+    a = mem.module[0] + ch["root"]
+    for o in ch["offs"]:
+        p = _atlas_u32(mem, a)
+        if not p or p < 0x10000:
+            return None
+        a = p + o
+    return a
+
+
+def atlas_find_chains(mem, targets, depth=3, maxoff0=0x100, maxoff=0x400, fan=200, per_target=30, np=None):
+    """reverse pointer scan (see f5_atlas.py): which fixed places in mhfo.dll lead to one of the target addresses?"""
+    mb, ms = mem.module
+    found, seen = [], set()
+    frontier = [(int(t), []) for t in targets]
+    for lvl in range(1, depth + 1):
+        if not frontier:
+            break
+        Ts = np.array(sorted({t for t, _ in frontier}), dtype=np.int64)
+        by_t = {}
+        for t, path in frontier:
+            by_t.setdefault(t, []).append(path)
+        lim, hits = (maxoff0 if lvl == 1 else maxoff), []
+        for rb, rs in mem.regions():
+            for off in range(0, rs, 4 << 20):
+                d = mem.read(rb + off, min(4 << 20, rs - off))
+                if not d or (rb + off) % 4:
+                    continue
+                a = np.frombuffer(d, dtype=np.uint8)
+                v = a[: (len(a) // 4) * 4].view(np.uint32).astype(np.int64)
+                i = np.searchsorted(Ts, v)
+                i[i >= len(Ts)] = len(Ts) - 1
+                diff = Ts[i] - v
+                m = (diff >= 0) & (diff <= lim) & (v > 0x10000)
+                for k in np.nonzero(m)[0]:
+                    hits.append((rb + off + int(k) * 4, int(Ts[i[k]]), int(diff[k])))
+                if len(hits) > 1500000:
+                    break
+                time.sleep(0.002)                              # be gentle with the game
+        hits.sort(key=lambda h: h[2])
+        nxt, cnt, slots = [], {}, set()
+        for slot, tgt, off in hits:
+            for path in by_t[tgt]:
+                p2 = [off] + path
+                if mb <= slot < mb + ms:
+                    key = (slot - mb, tuple(p2))
+                    if key not in seen:
+                        seen.add(key)
+                        found.append({"root": slot - mb, "offs": p2})
+                elif lvl < depth and cnt.get(tgt, 0) < per_target and slot not in slots:
+                    cnt[tgt] = cnt.get(tgt, 0) + 1
+                    slots.add(slot)
+                    nxt.append((slot, p2))
+        nxt.sort(key=lambda x: sum(x[1]))
+        frontier = nxt[:fan]
+    found.sort(key=lambda c: (len(c["offs"]), sum(c["offs"])))
+    return found
+
+
+class _AtlasLogHandler(logging.Handler):
+    """copies the overlay's normal log lines into the atlas log"""
+    def __init__(self, atlas):
+        super().__init__(logging.INFO)
+        self.atlas = atlas
+
+    def emit(self, rec):
+        try:
+            m = rec.getMessage()
+            if rec.exc_info:
+                m += " | " + "".join(traceback.format_exception(*rec.exc_info))[-600:]
+            self.atlas.put("log", m=m)
+        except Exception:
+            pass
+
+
+def atlas_value_scan(mem, vals, exclude, np, span=64, max_hits=12):
+    """Where in the game's memory do ALL of these small numbers (a monster's status thresholds) sit close together?
+    That is where the game loaded the monster's parameter record from, and the bytes around it hold the other parameters
+    (durations ...). Looks at 16 bit and 32 bit values, windows of `span` values, skips the monster array itself."""
+    out = []
+    vals = sorted(set(int(v) for v in vals))
+    for w, dt in ((2, "<u2"), (4, "<u4")):
+        for rb, rs in mem.regions():
+            for off in range(0, rs, 4 << 20):
+                d = mem.read(rb + off, min(4 << 20, rs - off))
+                if not d or len(d) < 64:
+                    continue
+                n = len(d) // w
+                u = np.frombuffer(d[: n * w], dtype=dt)
+                pos = [np.nonzero(u == v)[0] for v in vals]
+                if any(len(p) == 0 for p in pos):
+                    continue
+                k = min(range(len(vals)), key=lambda i: len(pos[i]))
+                for i in pos[k]:
+                    ok = True
+                    for j, pj in enumerate(pos):
+                        if j == k:
+                            continue
+                        x = np.searchsorted(pj, i)
+                        near = (x < len(pj) and pj[x] - i <= span) or (x > 0 and i - pj[x - 1] <= span)
+                        if not near:
+                            ok = False
+                            break
+                    if ok:
+                        a = rb + off + int(i) * w
+                        if exclude[0] <= a < exclude[1]:
+                            continue
+                        lo, hi = max(0, int(i) * w - 96), min(len(d), int(i) * w + 224)
+                        out.append({"addr": a, "w": w, "region": rb, "before": int(i) * w - lo, "data": d[lo:hi].hex()})
+                        if len(out) >= max_hits:
+                            return out
+                time.sleep(0.002)
+    return out
+
+
+class Atlas(threading.Thread):
+    def __init__(self, reader, here, enabled=True):
+        super().__init__(daemon=True, name="atlas")
+        self.r, self.enabled = reader, enabled
+        self.path, self.dbpath = os.path.join(here, ATLAS_LOG), os.path.join(here, ATLAS_DB)
+        self.q, self._lk = queue.Queue(), threading.Lock()
+        self.done, self._last_job = {}, 0.0
+        self._sn_key, self._sn_t, self._probe_t, self._res_t, self._res = None, 0.0, 0.0, 0.0, {}
+        try:
+            self.db = json.load(open(self.dbpath, encoding="utf-8"))
+        except Exception:
+            self.db = {}
+        try:
+            import numpy
+            self.np = numpy
+        except ImportError:
+            self.np = None
+        if enabled:
+            self.put("start", version=VERSION, numpy=self.np is not None, db={k: len(v) for k, v in self.db.items()})
+            log.addHandler(_AtlasLogHandler(self))
+
+    # ---- log file
+    def put(self, kind, **kw):
+        if not self.enabled:
+            return
+        try:
+            kw.update(t=round(time.time(), 3), k=kind)
+            line = json.dumps(kw, default=str, separators=(",", ":")) + "\n"
+            with self._lk:
+                try:
+                    if os.path.getsize(self.path) > 12 << 20:
+                        os.replace(self.path, self.path + ".1")
+                except OSError:
+                    pass
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(line)
+        except Exception:
+            pass
+
+    # ---- monster struct watch: where do status numbers come from, which field counts a stun / sleep down?
+    def _monwatch(self, r, mons, now):
+        arr = r._arr
+        if not arr:
+            return
+        mw = self.__dict__.setdefault("_mw", {})
+        g = r.g
+        for m in mons:
+            slot, mid = m["slot"], m["id"]
+            key = (arr, slot, mid)
+            base = arr + slot * STRIDE
+            e = mw.get(key)
+            if e is None:
+                e = mw[key] = {"act": {}, "scan": False}
+                d = g.read(base + 0x800, 0x350)                       # the whole status area once, for reference
+                self.put("mon_struct", slot=slot, id=mid, base=base, st=m.get("st"), data=d.hex() if d else None)
+            thr = {k: v[1] for k, v in (m.get("st") or {}).items()}
+            vals = set(thr.values())
+            if not e["scan"] and len(vals) >= 3 and self.np is not None and (arr, mid) not in self.done:
+                e["scan"] = True
+                self.done[(arr, mid)] = 1
+                self.q.put(("spawn_scan", sorted(vals), {"id": mid, "slot": slot, "thr": thr, "exclude": (arr, arr + STRIDE * MAX_SLOTS)}))
+                if not self.is_alive():
+                    try:
+                        self.start()
+                    except RuntimeError:
+                        pass
+            f = m.get("f893", 0) or 0
+            on = {}
+            for name, flag in (("stun", 0x10), ("sleep", FLAG_SLEEP), ("para", FLAG_PARA)):
+                st = (m.get("st") or {}).get(name)
+                if (st and st[1] > 0 and st[0] >= st[1]) or (f & flag):
+                    on[name] = True
+            for name in list(e["act"]):
+                if name not in on:                                    # just ended: one more sample, then forget
+                    t0, n = e["act"].pop(name)
+                    self._sdump(g, base, slot, mid, name + "_end", now - t0)
+            for name in on:
+                t0, n = e["act"].get(name, (now, 0))
+                if name not in e["act"] or (now - t0 >= n and n < 75):
+                    e["act"][name] = (t0, n + 1)
+                    self._sdump(g, base, slot, mid, name, now - t0)
+
+    def _sdump(self, g, base, slot, mid, what, el):
+        a, b = g.read(base, 0x40), g.read(base + 0x840, 0x300)
+        self.put("sdump", slot=slot, id=mid, what=what, el=round(el, 2), head=a.hex() if a else None, data=b.hex() if b else None)
+
+    # ---- what is going on right now (called every read loop; writes when something changes, else every 5 s)
+    def snap(self, r, mons):
+        if not self.enabled or not r.g.mhfo:
+            return
+        now = time.time()
+        if mons:
+            try:
+                self._monwatch(r, mons, now)
+            except Exception as e:
+                if now - getattr(self, "_mw_err", 0) > 30:
+                    self._mw_err = now
+                    self.put("error", where="monwatch", e=repr(e), tb=traceback.format_exc()[-600:])
+        g, base = r.g, r.g.mhfo[0]
+        ptrs = [g.u32(base + rva) for rva in ARRAY_PTR_RVAS]
+        tm = [g.u32(base + TIMER_REMAIN_RVA), g.u32(base + TIMER_REMAIN_RVA + 4), g.u32(base + TIMER_ELAPSED_RVA)]
+        hp = g.u32(base + HUD_PTR_RVA)
+        hud = g.u32(hp + HUD_TIMER_OFF) if hp and 0x10000 <= hp < 0x7FFF0000 else None
+        key = (r._arr, len(mons or []), (r.why or "")[:50] if not mons else "", r.retcd is not None, r.timer is not None,
+               r._cv_lock, hp is not None and hp > 0, tuple(ptrs))
+        if key == self._sn_key and now - self._sn_t < 5.0:
+            return
+        if not (mons or r.timer or r.retcd or r._arr) and now - self._sn_t < 30.0:
+            return                                           # nothing going on: only a heartbeat every 30 s
+        self._sn_key, self._sn_t = key, now
+        self.put("snap", arr=r._arr, ptrs=ptrs, why=("" if mons else r.why), timer=r.timer, ret=r.retcd, cv=r._cv_lock,
+                 tm_raw=tm, hud_ptr=hp, hud_val=hud, retwatch=[r._hud_dec, r._hud_prev],
+                 mons=[(m["slot"], m["id"], m["cur"], m["max"], m.get("size")) for m in (mons or [])][:12])
+        if not mons and r._good_t and now - r._good_t < 60 and now - self._probe_t > 2.0:
+            self._probe_t = now                              # health vanished: what do the pointers hold right now?
+            pr = {}
+            for p in [x for x in ptrs if x] + ([r._arr] if r._arr else []):
+                d = g.read(p, 0x40)
+                pr["%X" % p] = d.hex() if d else None
+            self.put("probe", why=r.why, mem=pr, arr_still=(g.read(r._arr, 4).hex() if r._arr and g.read(r._arr, 4) else None))
+
+    # ---- chain jobs
+    def job(self, name, addrs, **kw):
+        if not self.enabled or self.np is None:
+            return
+        k = (name, tuple(addrs))
+        if k in self.done or time.time() - self._last_job < 10.0:
+            return
+        self.done[k] = 1
+        self._last_job = time.time()
+        self.q.put((name, list(addrs), kw))
+        if not self.is_alive():
+            try:
+                self.start()
+            except RuntimeError:
+                pass
+
+    def run(self):
+        while True:
+            name, targets, kw = self.q.get()
+            if name == "spawn_scan":
+                try:
+                    t0 = time.time()
+                    hits = atlas_value_scan(_AtlasMem(self.r.g), targets, kw["exclude"], self.np)
+                    self.put("spawn_scan", id=kw["id"], slot=kw["slot"], thr=kw["thr"], secs=round(time.time() - t0, 1), hits=hits)
+                except Exception as e:
+                    self.put("error", where="spawn_scan", e=repr(e), tb=traceback.format_exc()[-800:])
+                continue
+            try:
+                mem = _AtlasMem(self.r.g)
+                t0 = time.time()
+                ch = atlas_find_chains(mem, targets, np=self.np, **kw)
+                tset = set(targets)
+                old = self.db.get(name, [])
+                keep = []
+                for c in old:                                # chains from earlier sessions: do they lead to the new target?
+                    a = atlas_eval(mem, c)
+                    if a in tset:
+                        c["n"] = c.get("n", 1) + 1
+                    else:
+                        c["m"] = c.get("m", 0) + 1
+                    if not (c.get("m", 0) >= 3 and c.get("n", 1) <= c.get("m", 0)):
+                        keep.append(c)
+                have = {(c["root"], tuple(c["offs"])) for c in keep}
+                for c in ch[:60]:
+                    if (c["root"], tuple(c["offs"])) not in have:
+                        keep.append({"root": c["root"], "offs": c["offs"], "n": 1, "m": 0})
+                keep.sort(key=lambda c: (-c.get("n", 1) + c.get("m", 0), len(c["offs"])))
+                self.db[name] = keep[:80]
+                with open(self.dbpath, "w", encoding="utf-8") as f:
+                    json.dump(self.db, f, indent=1)
+                self.put("chains", name=name, targets=targets, secs=round(time.time() - t0, 1), found=len(ch),
+                         best=[dict(c, text="mhfo+0x%X -> %s" % (c["root"], " -> ".join("+0x%X" % o for o in c["offs"]))) for c in keep[:12]])
+            except Exception as e:
+                self.put("error", where="chains " + name, e=repr(e), tb=traceback.format_exc()[-800:])
+            self._res_t = 0.0
+
+    def candidates(self, name="monster_array"):
+        """addresses the proven chains give right now (cached for a quarter of a second)"""
+        if not self.enabled or not self.db.get(name) or not self.r.g.mhfo:
+            return []
+        now = time.time()
+        if now - self._res_t < 0.25 and name in self._res:
+            return self._res[name]
+        self._res_t = now
+        out, mem = [], _AtlasMem(self.r.g)
+        for c in self.db[name]:
+            if c.get("n", 1) >= 2 or (c.get("n", 1) >= 1 and c.get("m", 0) == 0):
+                a = atlas_eval(mem, c)
+                if a and a not in out:
+                    out.append(a)
+            if len(out) >= 6:
+                break
+        self._res[name] = out
+        return out
+
+
 class Reader(threading.Thread):
     def __init__(self, monsters, interval=0.03, debug=False):
         super().__init__(daemon=True)
@@ -1594,6 +2160,7 @@ class Reader(threading.Thread):
         self._tm_last = None         # state of the quest timer / return detection
         self._tm_change = 0.0
         self._tm_running = False
+        self.in_quest = None
         self._hud_prev = None
         self._cv, self._cv_lock, self._cv_last, self._cv_t, self._cv_diag = {}, None, 1 << 30, 0.0, 0.0
         self._diag_return = 0.0
@@ -1623,235 +2190,116 @@ class Reader(threading.Thread):
         self._hunt_given = 0.0
         self._dbg_t = 0.0
         self.timer_live = False
+        self.hz = {}                 # slot -> {"id", "rows"}: hit-zone table data for the display
+        self.hz_note = ""            # why there is no table (shown in the table window)
+        self._hz_last_note = ""
+        self._hz_fail_since = {}     # monster id -> when its table first could not be read
+        self._hz_tb = {}             # (monster id, array) -> address of its normal hit-zone table
+        self._hz_bad = None
+        self._hz_t = 0.0
         self.why = ""                # reason of the last empty read (goes into the log)
+        self.atlas = None            # Atlas: writes f5_atlas.log and learns stable pointer chains
 
     def read_timer(self):
         g = self.g
         base = g.mhfo[0]
         remain = g.u32(base + TIMER_REMAIN_RVA)
         limit = g.u32(base + TIMER_REMAIN_RVA + 4)
+        self.no_quest_clock = remain == 0 and limit == 0       # both read fine and are zero: no quest (town)
         if remain is None or limit is None or not (0 < limit <= 30 * 3600 * 4) or remain > limit:
             return None
         return limit, remain
 
+    def _xored(self, rva, key_rva):
+        """The possible real values of a scrambled pointer: the stored value and the stored value XOR the key."""
+        g = self.g
+        base = g.mhfo[0]
+        out = []
+        for _ in range(3):
+            k = g.u32(base + key_rva)
+            v = g.u32(base + rva)
+            if v is None:
+                break
+            for c in (v, v ^ k if k is not None else v):
+                if 0x10000 <= c < 0x7FFF0000 and c not in out:
+                    out.append(c)
+            if g.u32(base + key_rva) == k:          # key unchanged: the pair belongs together
+                break
+        return out
+
+    def quest_object(self):
+        """(address, first 0x58 bytes) of the game's quest state object, or (None, None)."""
+        g = self.g
+        base = g.mhfo[0]
+        cands = self._xored(QUEST_STATE_RVA, QUEST_STATE_KEY_RVA)
+        last = self.__dict__.get("_qp")
+        if last and last not in cands:
+            last_ok = None
+        else:
+            last_ok = last
+        found = []
+        for c in ([last_ok] if last_ok else []) + cands:
+            if c & 0xF:                             # the game places the object on a 16-byte boundary
+                continue
+            head = g.read(c, 0x58)
+            if not head or len(head) < 0x58 or head[0] > 3:
+                continue
+            data = struct.unpack_from("<I", head, 0x4C)[0]
+            if c == last_ok or data == base + QUEST_DATA_RVA:
+                self._qp = c
+                return c, head
+            if 0x10000 <= data < 0x7FFF0000 and g.read(data + 0x5C, 1):
+                found.append((c, head))
+        if found:
+            self._qp = found[0][0]
+            return found[0]
+        return None, None
+
     def read_return(self, timer):
-        """Return countdown. Active only after the quest timer has stopped, while the game's HUD value counts down."""
+        """Return countdown in frames, or None, read from the game's quest state. Also sets self.in_quest."""
         g = self.g
         now = time.time()
         remain = timer[1] if timer else None
-        if remain is not None:
-            if remain != self._tm_last:
-                if self._tm_last is not None and remain < self._tm_last:
-                    self._tm_running = True
-                self._tm_last, self._tm_change = remain, now
+        if remain is not None and remain != self._tm_last:
+            if self._tm_last is not None:
+                self._tm_change = now
+            self._tm_last = remain
         self.timer_live = remain is not None and self._tm_change > 0 and now - self._tm_change < 2.0
-        frozen = (self._tm_running and now - self._tm_change > 1.0 and remain is not None and timer[0]
-                  and remain < timer[0] - 30)             # a clock that just sits at its start value is not stopped
-        if frozen:
-            if not self._fz_t:
-                self._fz_t = now
-                self._hunt, self._hunt_addrs, self._hunt_n = None, [], 0
-                self._cv = {}
-                self._ret_done = False
-                trace.info("QUEST CLOCK STOPPED at %s: looking for the return countdown", timer)
+
+        phase = step = left = None
+        _, head = self.quest_object()
+        if head:
+            phase, step = head[0], head[1]
+            left = struct.unpack_from("<I", head, 0x10)[0]
+            self._qh = (now, phase, step, left)
+        else:                                       # caught the game mid-change: keep the last reading for a moment
+            last = self.__dict__.get("_qh")
+            if last and now - last[0] < 1.0:
+                phase, step, left = last[1:]
+        if phase is not None and (phase, step) != self.__dict__.get("_qs"):
+            self._qs = (phase, step)
+            log.info("Quest state: phase %s step %s countdown %s, quest clock %s", phase, step, left, timer)
+        returning = phase == 1 and step == QUEST_RETURN_STEP and left is not None and 0 < left <= 1800
+
+        if timer is None and not self.__dict__.get("no_quest_clock"):
+            self.in_quest = None                       # unknown: do not hide anything because of it
+            self._out_since = None
         else:
-            self._fz_t = 0.0
-            self._ret_done = False
-        hud = None
-        p = g.u32(g.mhfo[0] + HUD_PTR_RVA)
-        if p and 0x10000 <= p < 0x7FFF0000:
-            hud = g.u32(p + HUD_TIMER_OFF)
-        if hud is not None and self._hud_prev is not None and hud != self._hud_prev:
-            self._hud_dec = self._hud_dec + 1 if hud < self._hud_prev else 0
-        if hud != self._hud_prev:
-            self._hud_prev = hud
-        if frozen and now - self._diag_return > 5.0:
-            self._diag_return = now
-            log.info("Return watch: quest timer stopped at %s, hud pointer %s value %s (decreasing reads: %d)",
-                     remain, hex(p) if p else p, hud, self._hud_dec)
-        if not (frozen and hud is not None and 30 < hud <= RETURN_MAX_FRAMES):
-            self._hud_dec = 0
-            scanned = self.return_scan(frozen)
-            if scanned is not None:
-                if self.retcd is None:
-                    log.info("Return countdown started (auto-detected): %d frames, quest timer %s", scanned, timer)
-                return scanned
-            if self.retcd is not None:
-                log.info("Return countdown ended / not active (hud=%s, quest timer %s)", hud, timer)
-            return None
-        if self._hud_dec >= 3:
+            ticking = timer is not None and self._tm_change > 0 and now - self._tm_change < CLOCK_IDLE_SECONDS
+            # phase 0 = quest running, 1 = quest ending (cut scenes, return countdown; the clock stands still), 2/3 = over
+            inside = returning or phase == 1 or (ticking and phase not in (2, 3))
+            if inside:
+                self._out_since = None
+                self.in_quest = True
+            else:
+                if self.__dict__.get("_out_since") is None:
+                    self._out_since = now
+                if self.in_quest is not True or now - self._out_since >= IN_QUEST_OFF_DELAY:
+                    self.in_quest = False
+        if returning:
             if self.retcd is None:
-                log.info("Return countdown started: %d frames (%.1f s), quest timer %s", hud, hud / 30.0, timer)
-            return hud
-        return self.retcd if self.retcd is not None and self._hud_dec else None
-
-    # -- return countdown, auto detection ------------------------------------------------------------------
-    def _hunt_addrs_live(self):
-        """True while the addresses the hunt found are still being tracked (about 4 s before trying again)."""
-        if not self._hunt_addrs:
-            return False
-        if time.time() - self._hunt_given > 4.0:
-            self._hunt_addrs = []
-            return False
-        return True
-
-    def _scan_blocks(self):
-        g = self.g
-        base = g.mhfo[0]
-        blocks = []
-        seen_p = []
-        for rva in (HUD_PTR_RVA - 0x10, HUD_PTR_RVA - 8, HUD_PTR_RVA, 0xC1D160, 0x1E3721C, 0x546A858):
-            p = g.u32(base + rva)
-            if p and 0x10000 <= p < 0x7FFF0000 and not any(abs(p - q) < 0x1000 for q in seen_p):
-                seen_p.append(p)
-                blocks.append((p - 0x400, 0x2400))
-        blocks.append((base + TIMER_REMAIN_RVA - 0x200, 0x400))
-        for a in self._hunt_addrs:
-            blocks.append((a, 4))
-        return blocks
-
-    def _hash_pages(self, want=None):
-        """{page address: crc} of all writable memory (want = None), or {page: bytes} of the pages whose crc differs
-        from the dict `want`. Pages are 4 KB; identical pages are skipped, so only what changed is examined."""
-        g = self.g
-        hashes, changed = {}, {}
-        for base, size in g.writable_regions():
-            for off in range(0, size, 1 << 20):
-                n = min(1 << 20, size - off)
-                d = g.read(base + off, n)
-                if not d:
-                    continue
-                for i in range(0, len(d) - 4095, 4096):
-                    page = d[i:i + 4096]
-                    a = base + off + i
-                    c = zlib.crc32(page)
-                    hashes[a] = c
-                    if want is not None and a in want and want[a] != c and len(changed) < 6000:
-                        changed[a] = page
-        return hashes, changed
-
-    def hunt_step(self, now):
-        """Memory-wide search for the return countdown: pages that change between snapshots, then words in them that
-        go down by about 30 per second. Runs in three steps (hash everything, keep changed pages, compare again)."""
-        h = self._hunt
-        if h is None:
-            if self._hunt_n >= 6:
-                return
-            t0 = time.time()
-            hashes, _ = self._hash_pages()
-            self._hunt = {"phase": 1, "t": time.time(), "hash": hashes}
-            log.info("Return hunt %d: %d pages hashed in %.2f s", self._hunt_n + 1, len(hashes), time.time() - t0)
-            return
-        if now - h["t"] < 0.6:
-            return
-        if h["phase"] == 1:
-            ts = time.time()
-            hashes, changed = self._hash_pages(h["hash"])
-            self._hunt = {"phase": 2, "t": (ts + time.time()) / 2, "pages": changed}     # mid-pass time of the copies
-            log.info("Return hunt: %d pages changed", len(changed))
-            return
-        if h["phase"] == 2:
-            ts = time.time()
-            found = []
-            pages = list(h["pages"].items())
-            dt = max(0.3, (ts + (ts + 0.02 * len(pages) / 1000)) / 2 - h["t"])      # the re-reads are quick
-            for a, old in pages:
-                new = self.g.read(a, 4096)
-                if not new or len(new) < 4096:
-                    continue
-                if new == old:
-                    continue
-                wo = struct.unpack("<1024I", old)
-                wn = struct.unpack("<1024I", new)
-                for i in range(1024):
-                    vo, vn = wo[i], wn[i]
-                    if vn < vo and 30 < vo <= RETURN_MAX_FRAMES:
-                        rate = (vo - vn) / dt
-                        if 12 <= rate <= 70:
-                            found.append(a + 4 * i)
-                            if len(found) >= 300:
-                                break
-                if len(found) >= 300:
-                    break
-            self._hunt_addrs = found
-            self._hunt_given = time.time()
-            self._hunt = None
-            self._hunt_n += 1
-            log.info("Return hunt: %d words falling at about 30/s: %s", len(found),
-                     " ".join("%X" % x for x in found[:12]))
-
-    def return_scan(self, quest_over):
-        """Looks for a u32 that counts down at about 30 per second (a 30 fps countdown) in the objects around the quest
-        HUD, because the counter does not always sit at the same offset. Returns the frames left or None."""
-        g = self.g
-        now = time.time()
-        if self._cv_lock is not None:
-            v = g.u32(self._cv_lock)
-            if v is not None and 0 < v <= RETURN_MAX_FRAMES and v <= self._cv_last:
-                self._cv_last = v
-                return v
-            if (v is not None and self._cv_last <= 150 and self._cv_last + 30 < v <= RETURN_MAX_FRAMES
-                    and not getattr(self, "_cv_reloaded", False)):
-                # the ~2.8 s lead-in reloads the same counter to the real 60 s / 20 s value: keep following it
-                self._cv_reloaded = True
-                self._cv_last = v
-                log.info("Return counter 0x%X reloaded to %d (%.1f s)", self._cv_lock, v, v / 30.0)
-                return v
-            log.info("Return counter 0x%X ended (value %s)", self._cv_lock, v)
-            if not v or v <= 30:
-                # it counted down to the end: the later countdowns (reward screens, 120 s) are not this one
-                self._ret_done = True
-                log.info("Return countdown finished; later countdowns in this quest are ignored")
-            self._cv_lock, self._cv, self._cv_last = None, {}, 1 << 30
-            self._cv_reloaded = False
-            return None
-        if self._ret_done:
-            return None
-        if not quest_over:
-            self._cv = {}
-            return None
-        if self._fz_t and now - self._fz_t < 150 and not self._hunt_addrs_live():
-            try:
-                self.hunt_step(now)
-            except Exception:
-                log.exception("Return hunt failed")
-                self._hunt_n = 99
-        if now - self._cv_t < 0.2:
-            return None
-        self._cv_t = now
-        seen = 0
-        for addr, size in self._scan_blocks():
-            data = g.read(addr, size)
-            if not data:
-                continue
-            n = len(data) // 4
-            for i, v in enumerate(struct.unpack_from("<%dI" % n, data)):
-                if not (30 < v <= RETURN_MAX_FRAMES):
-                    continue
-                a = addr + 4 * i
-                seen += 1
-                e = self._cv.get(a)
-                if e is None:
-                    self._cv[a] = [v, now, 0]
-                    continue
-                dt = now - e[1]
-                if v < e[0]:
-                    rate = (e[0] - v) / max(dt, 0.01)
-                    e[2] = e[2] + 1 if 18 <= rate <= 45 else 0
-                elif v > e[0]:
-                    e[2] = 0
-                e[0], e[1] = v, now
-                if e[2] >= 4 and dt > 0.05:
-                    self._cv_lock, self._cv_last = a, v
-                    self._cv_reloaded = False
-                    if tracing():
-                        threading.Thread(target=self._pointer_hunt, args=(a,), daemon=True, name="pointers").start()
-                    log.info("Return counter found at 0x%X (value %d = %.1f s), quest timer %s", a, v, v / 30.0,
-                             self.timer)
-                    return v
-        if now - self._cv_diag > 5.0:
-            self._cv_diag = now
-            log.info("Return scan: %d candidate words in range, none counting down at 30/s yet", seen)
+                log.info("Return countdown: %.0f s", left / 30.0)
+            return left
         return None
 
     def _read_status(self, blk):
@@ -1876,14 +2324,22 @@ class Reader(threading.Thread):
         w1 = struct.unpack_from("<H", blk, OFF_CUR)[0]
         w2 = struct.unpack_from("<H", blk, OFF_MAX)[0]
         cur, mx = decode_hp(w1, w2, t, key)
-        if mx > 0 and mx + 1 < cur <= 3 * mx:
-            # the game can raise the HP above the stored maximum a few seconds into a quest (party-size multiplier):
-            # accept it and use the highest value seen as the maximum
-            mx = cur
         if mx > 0:
+            # The maximum is decoded from the game on every read. A value is never carried over: while a quest loads the
+            # decode can give garbage once (6800/23508) and a remembered maximum made that stick for the whole hunt.
+            # Only a current HP that stays above the stored maximum (party-size multiplier) raises it, and that is
+            # tied to the stored value it was seen with.
             hk = (slot, blk[OFF_ID])
-            mx = max(mx, self._hpmax.get(hk, 0))
-            self._hpmax[hk] = mx
+            if mx + 1 < cur <= 3 * mx:
+                o = self._hpmax.get(hk)
+                if o is None or o[0] != mx:
+                    o = self._hpmax[hk] = [mx, cur]
+                o[1] = max(o[1], cur)
+                mx = o[1]
+            else:
+                o = self._hpmax.get(hk)
+                if o is not None and o[0] == mx:
+                    mx = o[1]
         if mx <= 0 or cur < -1 or cur > mx + 1:
             rej.append("slot %d id %d hp-decode %d/%d (key %X T %X)" % (slot, blk[OFF_ID], cur, mx, key, t))
             return None
@@ -1907,6 +2363,12 @@ class Reader(threading.Thread):
             mon["h8"] = struct.unpack_from("<H", blk, 0x8)[0]
             mon["parts"] = [(i, struct.unpack_from("<h", blk, OFF_PART_HP + 8 * i)[0]) for i in range(PART_SLOTS)]
             mon["h838"] = struct.unpack_from("<H", blk, 0x838)[0]
+            mon["act_id"], mon["act_grp"] = blk[0x14], blk[0x15]
+            mon["c1f"] = blk[0xC1F]
+            mon["stag"] = tuple(blk[0x35A + 8 * i] for i in range(10))
+            mon["enraged"] = blk[0xA96] != 0
+            a90, a92 = struct.unpack_from("<HH", blk, 0xA90)
+            mon["rage"] = (a92, a90) if 0 < a90 < 30000 and a92 < 30000 else None
             mon["c32"] = struct.unpack_from("<H", blk, 0xC32)[0]
             mon["a94"] = struct.unpack_from("<H", blk, 0xA94)[0]
             if (a6a & 0xA00) and 0 < b46 <= 0x800 and cur > 0:
@@ -1931,249 +2393,127 @@ class Reader(threading.Thread):
             v = getattr(s, "st_%s_seconds" % name, 0)
             if v:
                 return float(v)
-        return None
+        return STATUS_SECONDS.get((mid, name))
 
-    def _track_trap(self, mons):
-        """Hold timers read from the monster data (frames, 30 = 1 s). Sets on each monster dict:
-        m["hold"] = (kind, seconds left) for kind Stun / Para / Shock (+0x8 counter jumps UP to 300 / 299 / 240 and counts
-        down 1 per frame; Stun and Para are told apart by the para flag bit 0x08 at the jump), also Sleep (900);
-        m["trap"] = ("Pitfall", left): +0xC32 jumps from 0 to the hold length (600 = 20 s, 360 = 12 s on an enraged
-        monster) and counts down 1 per frame;
-        m["trip"] = left for monsters/animation states listed in TRIP_STATES (measured), else m["trip_up"] = seconds since
-        the +0x8 count-up (0..120) marked the trip.
-        Every change of +0x838 is logged with the time spent in the previous state, to learn more states."""
-        hold = self.__dict__.setdefault("_hold", {})
-        pv = self.__dict__.setdefault("_h8_prev", {})
-        cand = self.__dict__.setdefault("_h8_cand", {})
-        trip = self.__dict__.setdefault("_trip", {})
-        pit = self.__dict__.setdefault("_pit", {})
-        jp = self.__dict__.setdefault("_h8_jump", {})
-        s838 = self.__dict__.setdefault("_s838", {})
-        now = time.monotonic()
-        seen = set()
+    def _trip_table(self):
+        """Learned trip lengths {"mid,state": seconds} (seeded with the ones measured in earlier logs)."""
+        t = self.__dict__.get("_trips_known")
+        if t is None:
+            t = self._trips_known = {"%d,%d" % k: v for k, v in TRIP_STATES.items()}
+            t.update({"%d,%d" % k: v for k, v in TRIP_SEEN.items()})
+            try:
+                with open(self._trip_path(), encoding="utf-8") as f:
+                    for name, v in json.load(f).items():      # the longest length wins: a short one was a cut-off fall
+                        t[name] = max(float(v), t.get(name, 0.0))
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return t
+
+    def _trip_path(self):
+        base = os.path.dirname(os.path.abspath(self.settings.path)) if self.settings is not None else app_dir()
+        return os.path.join(base, TRIP_LEARNED_FILE)
+
+    def _timer(self, key, now, frames):
+        """(elapsed, total) for a state that started at the first call, from the game's frames-left counter."""
+        t0 = self._act.setdefault(key, now)
+        el = now - t0
+        if frames is None or not 0 < frames <= 9000:
+            return (el, None)
+        return (el, el + frames / 30.0)
+
+    def _track_exact(self, mons, now):
+        """Statuses, traps, trips and enrage read straight from the game: the action the monster is performing
+        (+0x15 group, +0x14 id; which action means what is per monster, see MONSTER_DATA_JSON), the frame counter the
+        game counts down for it (+0x8), the pitfall counter (+0xC32) and the enrage flag / counter (+0xA96 / +0xA94)."""
+        prev = self.__dict__.setdefault("_prev8", {})
+        trips = self.__dict__.setdefault("_trip_now", {})
+        flash = self.__dict__.setdefault("_flash_on", {})
+        live = set()
         for m in mons:
+            if "act_id" not in m:
+                continue
             k = (m["slot"], m["id"])
-            v = m.get("h8")
-            if v is None:
-                continue
-            seen.add(k)
-            prev, pv[k] = pv.get(k, 0), v
-            alive = m.get("cur", 1) > 0
-            a838 = m.get("h838")
-            # --- log every animation-state change with the duration of the previous one
-            o = s838.get(k)
-            if a838 is not None and (o is None or o[0] != a838):
-                if o is not None:
-                    log.info("STATE838 slot %d id %d: 0x%X -> 0x%X (0x%X lasted %.1f s) t=%s +8=%d flags=0x%02X", k[0], k[1],
-                             o[0], a838, o[0], now - o[1], self._trace_time(), v, m.get("f893") or 0)
-                s838[k] = (a838, now)
-            fl_ = self.__dict__.setdefault("_flash_on", {})
-            if m.get("flash") is not None and k not in fl_:
-                fl_[k] = m["flash"]
-                log.info("FLASH START slot %d id %d length %.1f s (counter %d) t=%s", k[0], k[1], m["flash"],
-                         int(m["flash"] * 30), self._trace_time())
-            elif m.get("flash") is None and k in fl_:
-                log.info("FLASH END slot %d id %d (started at %.1f s) t=%s", k[0], k[1], fl_.pop(k), self._trace_time())
-            if not alive:
-                hold.pop(k, None); trip.pop(k, None); pit.pop(k, None); jp.pop(k, None)
-                continue
-            # --- hold timers from +0x8
-            h = hold.get(k)
-            if h is not None and (v == 120 or (v == 0 and h["kind"] == "Sleep")) and h.get("last", h["v0"]) > 170 and now - h["t0"] < 3.0:
-                pv[k] = prev                         # the sleep start flickers the counter to 120 (trip count-up cap) or 0 for a frame (Shogun: 900 -> 0 -> 900)
-                v = prev
-            if h is not None:
-                h["last"] = v
-                idle = now - h["chg"]
-                # the counter holds its start value for about 1-4 s (lead-in) before it starts to fall: only end when it is
-                # idle for long at the start value, idle for 0.6 s once falling, or the animation state changed and it never moved
-                stale = v == prev and (idle > 0.6 if v != h["v0"] else (idle > 5.0 or (idle > 0.5 and a838 != h["a838"] and h["kind"] != "Sleep")))
-                if h["kind"] == "Sleep":
-                    if m.get("f893") is not None and m["f893"] & FLAG_SLEEP:
-                        h["flag_seen"] = True
-                    elif h.get("flag_seen"):
-                        h["woke"] = h.get("woke") or now
-                        stale = stale or now - h["woke"] > 0.5      # woken up by a hit: the counter is no longer meaningful
-                if v == 0 or v > prev or stale:
-                    log.info("HOLD END %s slot %d id %d counter=%d (started at %d) t=%s", h["kind"], k[0], k[1], v, h["v0"],
-                             self._trace_time())
-                    hold.pop(k)
-                    h = None
-                else:
-                    if v != prev:
-                        h["chg"] = now
-                    m["hold"] = (h["kind"], v / 30.0)
-            # a hold starts when the counter jumps UP (from 0 / 65535 / a trip count-up) to the hold length in frames; the
-            # length differs per monster and kind (stun 300, para 299 or 449, sleep 600 or 900, shock 240 or 299), so it is
-            # read from the jump. The kind comes from the game's own flags (para 0x08, stun 0x10, asleep 0x02) or, for a
-            # trap, from the animation state (+0x838 low byte 0x04). Moves that merely load the counter with 300 (Kamu
-            # Orugaron state 0xF01) have none of these and are ignored.
-            base = 0 if prev == 0xFFFF else prev
-            if h is None and v > base + 50 and 60 <= v <= 1200 and v != 0xFFFF:
-                jp[k] = {"v": v, "t": now, "a838": a838}
-            jc = jp.get(k)
-            if h is None and jc is not None:
-                if now - jc["t"] > 1.2:
-                    jp.pop(k)
-                    log.info("COUNTER JUMP not a hold slot %d id %d: +0x8 -> %d (%.1f s) state 0x%X flags=0x%02X t=%s", k[0], k[1],
-                             jc["v"], jc["v"] / 30.0, jc["a838"] or 0, m.get("f893") or 0, self._trace_time())
-                else:
-                    fl = m.get("f893") or 0
-                    kind = None
-                    if fl & FLAG_PARA and jc["v"] <= 700:
-                        kind = "Para"
-                    elif fl & 0x10 and jc["v"] <= 700:
-                        kind = "Stun"
-                    elif fl & FLAG_SLEEP:
-                        kind = "Sleep"
-                    elif ((jc["a838"] or 0) & 0xFF) == 0x04 and not (m.get("c32") or 0) > 0 and jc["v"] >= 200:
-                        kind = "Shock"
-                    if kind:
-                        jp.pop(k)
-                        v0 = jc["v"]
-                        hold[k] = {"kind": kind, "chg": now, "t0": now, "v0": v0, "a838": a838}
-                        m["hold"] = (kind, v / 30.0)
-                        log.info("HOLD START %s slot %d id %d counter=%d (%.1f s, jumped to %d) state 0x%X flags=0x%02X t=%s",
-                                 kind, k[0], k[1], v, v / 30.0, v0, a838 or 0, fl, self._trace_time())
-            # --- trip: a known (monster, animation state) has a measured length; otherwise the +0x8 count-up (0..120, starts
-            # about 2 s after the fall) marks a trip and the timer counts up until the animation state changes
-            ent = s838.get(k)
-            tl = TRIP_STATES.get((k[1], a838))
-            if tl is not None and ent is not None:
-                left = tl - (now - ent[1])
-                if left > 0:
-                    m["trip"] = left
-                trip.pop(k, None)
-            else:
-                ramp = prev == 0 and 0 < v <= 60
-                if ramp:
-                    cand[k] = v
-                elif k in cand and prev > 0 and v > prev and v <= 125:
-                    cand.pop(k)
-                    ent0 = s838.get(k)
-                    trip[k] = (now - v / 30.0, a838, max(0.0, (now - v / 30.0) - ent0[1]) if ent0 and ent0[0] == a838 else 0.0)
-                    log.info("TRIP START (unknown length) slot %d id %d state 0x%X counter=%d t=%s", k[0], k[1], a838 or 0, v,
-                             self._trace_time())
-                elif v == 0 or v < prev:
-                    cand.pop(k, None)
-                tp = trip.get(k)
-                if tp is not None:
-                    if a838 != tp[1] or now - tp[0] > 30.0:
-                        log.info("TRIP END slot %d id %d after %.1f s t=%s", k[0], k[1], now - tp[0], self._trace_time())
-                        trip.pop(k)
-                    else:
-                        # no counter holds the trip length, but the count-up (+0x8, 0 -> 120 = 4 s) always starts a fixed
-                        # time after the fall and the trip ends ~1.7 s after it stops (Yian Garuga: starts at once, 5.6 s;
-                        # Rathian: starts 2 s late, 8.0 s), so the end is estimated from when the count-up began
-                        ent1 = s838.get(k)
-                        total = tp[2] + 4.0 + TRIP_TAIL
-                        if ent1 is not None and ent1[0] == tp[1]:
-                            left = total - (now - ent1[1])
-                            if left > 0:
-                                m["trip"] = left
-                            m["trip_est"] = True
-                        else:
-                            m["trip_up"] = now - tp[0]
-            # --- pitfall: +0xC32 jumps from 0 to the hold length in frames (600 = 20 s normally, 360 = 12 s when the monster
-            # was enraged) and counts down 1 per frame after a ~1 s lead-in; the length differs per situation, so read it
-            c32 = m.get("c32")
-            if c32 is not None:
-                pt = pit.get(k)
-                pprev = self._c32_prev.get(k, 0) if hasattr(self, "_c32_prev") else 0
-                self.__dict__.setdefault("_c32_prev", {})[k] = c32
-                if pt is not None:
-                    idle = now - pt["chg"]
-                    if c32 == 0 or c32 > pprev or (c32 == pprev and idle > (5.0 if c32 == pt["v0"] else 0.6)):
-                        log.info("TRAP END Pitfall slot %d id %d counter=%d (started at %d = %.1f s) t=%s", k[0], k[1], c32,
-                                 pt["v0"], pt["v0"] / 30.0, self._trace_time())
-                        pit.pop(k)
-                        pt = None
-                    elif c32 != pprev:
-                        pt["chg"] = now
-                if pt is None and c32 > pprev + 50 and 60 <= c32 <= 3000 and (a838 or 0) & 0xFF == 0x04:
-                    pt = pit[k] = {"v0": c32, "chg": now}
-                    log.info("TRAP START Pitfall slot %d id %d counter=%d (%.1f s) state 0x%X t=%s", k[0], k[1], c32,
-                             c32 / 30.0, a838 or 0, self._trace_time())
-                if pt is not None:
-                    m["trap"] = ("Pitfall", c32 / 30.0)
-        for d in (hold, trip, pit, cand, jp):
-            for k in list(d):
-                if k not in seen:
-                    d.pop(k, None)
-
-    def _track_active(self, mons, now):
-        """Sleep / paralysis / enrage: time since the state began (flag set by the game, build-up at its threshold, or
-        attack multiplier raised). Counts down when the length is known (ini or measured earlier), up otherwise.
-        Never runs on a dead monster. Also logs changing fields (finding new timers)."""
-        for m in mons:
-            f = m.get("f893")
-            if f is None:
-                continue
-            sts = m.get("st") or {}
+            db = monster_data(m["id"])
             alive = m["cur"] > 0
-            states = {}
-            for name, bit in (("sleep", FLAG_SLEEP), ("para", FLAG_PARA)):
-                cur_thr = sts.get(name)
-                states[name] = bool(f & bit) or bool(cur_thr and cur_thr[1] > 0 and cur_thr[0] >= cur_thr[1])
-            hold = m.get("hold")
-            if m.get("h8") is not None:        # exact hold countdown available: Stun / para last exactly as long as it
-                states["para"] = bool(hold and hold[0] == "Para")
-                states["stun"] = bool(hold and hold[0] == "Stun")
-                if hold and hold[0] in ("Para", "Stun"):
-                    states["sleep"] = False    # sleep flag already set but the sleep only begins when the stun ends
-            else:
-                states["stun"] = False
-            atk = m.get("atk")
-            if atk:
-                bk = (m["slot"], m["id"])
-                base = min(self._atk_base.get(bk, atk), atk)
-                self._atk_base[bk] = base
-                states["enrage"] = atk >= base * 1.15
-            else:
-                states["enrage"] = False
+            grp, aid, h8 = m["act_grp"], m["act_id"], m.get("h8") or 0
+            state = (aid << 8) | grp
+            kind = db.get("actions", {}).get((grp, aid)) if alive else None
             act = {}
-            for name, on in states.items():
-                on = on and alive
-                k = (m["slot"], m["id"], name)
-                st = self._act.get(k)
-                if on:
-                    if st is None:
-                        st = self._act[k] = [now, now]
-                        log.info("State START t=%s slot %d id %d: %s (flags 0x%02X atk %s)", self._trace_time(), m["slot"], m["id"],
-                                 name, f, atk)
-                    st[1] = now
-                elif st is not None and now - st[1] > 0.4:
-                    dur = st[1] - st[0]
-                    log.info("State END t=%s slot %d id %d: %s after %.1f s%s", self._trace_time(), m["slot"], m["id"], name, dur,
-                             "" if alive else " (monster dead)")
-                    del self._act[k]
-                    st = None
-                if st is not None and (on or name not in ("stun", "para")):
-                    el = now - st[0]
-                    exp = self._duration(m["id"], name)
-                    if hold and hold[0].lower() == name:
-                        exp = el + hold[1]            # real countdown in the monster data (+0x8)
-                    elif name == "enrage" and m.get("a94") and 0 < m["a94"] <= 6000:
-                        exp = el + m["a94"] / 30.0   # enrage countdown at +0xA94 (2400 frames = 80 s)
-                    act[name] = (el, exp)
+            if kind == "shock":
+                t = self._timer((k, "shock"), now, h8)
+                if t[1] is not None:
+                    m["hold"] = ("Shock", t[1] - t[0])
+                live.add((k, "shock"))
+            elif kind:
+                act[kind] = self._timer((k, kind), now, h8)
+                live.add((k, kind))
+            if alive and m.get("c1f") and 0 < (m.get("c32") or 0) <= 3000:
+                m["trap"] = ("Pitfall", m["c32"] / 30.0)
+            if alive and m.get("enraged"):
+                act["enrage"] = self._timer((k, "enrage"), now, m.get("a94"))
+                live.add((k, "enrage"))
+            if m.get("flash") is not None and k not in flash:
+                flash[k] = m["flash"]
+                log.info("FLASH START slot %d id %d length %.1f s", k[0], k[1], m["flash"])
+            elif m.get("flash") is None:
+                flash.pop(k, None)
             m["act"] = act
-            raw = m.get("raw")
-            if raw is not None:
-                old = self._raw.get(m["slot"])
-                self._raw[m["slot"]] = raw
-                if old is not None and old != raw and len(old) == len(raw) and now - self._diff_t >= 0.25:
-                    ch = []
-                    vol = self._volatile.setdefault(m["slot"], {})
-                    for i in range(0, len(raw) - 1, 2):
-                        if raw[i:i + 2] != old[i:i + 2]:
-                            off = 0x820 + i
-                            vol[off] = vol.get(off, 0) + 1
-                            if vol[off] <= 120:
-                                ch.append("%X:%X>%X" % (off, int.from_bytes(old[i:i + 2], "little"),
-                                                       int.from_bytes(raw[i:i + 2], "little")))
-                    if ch:
-                        self._diff_t = now
-                        log.info("Fields slot %d id %d: %s", m["slot"], m["id"], " ".join(ch[:24]))
+
+            # --- trip
+            p8, prev[k] = prev.get(k), h8
+            counting = alive and grp == 4 and p8 is not None and p8 < h8 <= 120 and h8 - p8 <= 15
+            is_trip = alive and grp == 4 and (aid in db.get("trip", ()) or (m["id"], state) in TRIP_STATES)
+            tr = trips.get(k)
+            if tr is not None and (not alive or tr["state"] != state):
+                dur = now - tr["t0"]
+                trips.pop(k)
+                if alive and grp != 5 and 2.0 <= dur <= 20.0:          # ended normally: remember how long it took
+                    tab = self._trip_table()
+                    name = "%d,%d" % (m["id"], tr["state"])
+                    tab[name] = max(round(dur, 2), tab.get(name, 0.0))   # a hit can cut a fall short: keep the longest
+                    log.info("TRIP END slot %d id %d state 0x%X after %.2f s", k[0], k[1], tr["state"], dur)
+                    try:
+                        with open(self._trip_path(), "w", encoding="utf-8") as f:
+                            json.dump(tab, f, indent=1)
+                    except OSError:
+                        log.exception("Could not save the trip lengths")
+                tr = None
+            if tr is None and (is_trip or (counting and h8 <= 30 and kind is None)):
+                tr = trips[k] = {"state": state, "t0": now, "count": False}
+                log.info("TRIP START slot %d id %d state 0x%X (+8=%d)", k[0], k[1], state, h8)
+            if tr is not None:
+                el = now - tr["t0"]
+                if counting:
+                    tr["count"] = True
+                known = self._trip_table().get("%d,%d" % (m["id"], tr["state"]))
+                if tr["count"] and h8 <= 120 and (m["id"], tr["state"]) not in FIXED_TRIPS:
+                    # this monster family counts the fall up to 120 frames, then gets up for TRIP_TAIL seconds
+                    tr.setdefault("end", now + (120 - h8) / 30.0 + TRIP_TAIL)
+                    if h8 < 120:
+                        tr["end"] = now + (120 - h8) / 30.0 + TRIP_TAIL
+                    m["trip"] = max(0.01, tr["end"] - now)
+                elif known:
+                    # the length rounded up to whole seconds; while the fall is still on it stays at 1 s, never counts up
+                    m["trip"] = max(0.01, math.ceil(known - 0.05) - el)
+                else:
+                    m["trip_up"] = el
+
+            # --- log every action change (for finding anything still missing)
+            st = self.__dict__.setdefault("_s838", {})
+            o = st.get(k)
+            if o is None or o[0] != state:
+                if o is not None:
+                    log.info("ACTION slot %d id %d: 0x%X (%.1f s) -> 0x%X%s +8=%d t=%s", k[0], k[1], o[0], now - o[1], state,
+                             " = " + kind if kind else "", h8, self._trace_time())
+                st[k] = (state, now)
+        for key in list(self._act):
+            if key not in live:
+                del self._act[key]
+        slots = {(m["slot"], m["id"]) for m in mons}
+        for d in (prev, trips, flash):
+            for k in list(d):
+                if k not in slots:
+                    d.pop(k)
 
     def _log_timer_events(self, mons, now):
         """Always logged (not only in the trace file): the moment a status build-up reaches its threshold, with the hunt
@@ -2183,7 +2523,7 @@ class Reader(threading.Thread):
         for m in mons:
             key = (m["slot"], m["id"])
             for name, (cur, thr) in (m.get("st") or {}).items():
-                on = thr > 0 and cur >= thr
+                on = thr > 0 and cur >= thr and m.get("cur", 1) > 0        # a dead monster has no statuses
                 k = (key, name)
                 st = self._tev.get(k)
                 if on and st is None:
@@ -2463,6 +2803,13 @@ class Reader(threading.Thread):
                     rng.append([r["at"], r["at"]])
             rng = [(lo - 0x100, hi + 0x100) for lo, hi in rng if hi < 0x40000000 and hi - lo < 0x1000]
             out["struct_ranges"] = rng
+            # raw bytes around the object (its real start is not known) and a wide search range for pointers to it
+            out["struct_raw"] = []
+            for lo, hi in rng:
+                blk = g.read(lo - 0x1000, hi - lo + 0x1400)
+                if blk:
+                    out["struct_raw"].append({"at": lo - 0x1000, "data": blk.hex()})
+            rng = [(lo - 0x1000, hi + 0x400) for lo, hi in rng]
             out["struct_refs"] = []
             if rng:
                 hv2 = sorted({x >> 16 for lo, hi in rng for x in (lo, hi)})
@@ -2484,6 +2831,20 @@ class Reader(threading.Thread):
                             if any(lo <= v <= hi for lo, hi in rng) and len(out["struct_refs"]) < 200:
                                 out["struct_refs"].append({"at": base + off + i, "to": v,
                                                            "ctx": buf[max(0, i - 0x40):i + 0x44].hex(), "ctx_base": base + off + max(0, i - 0x40)})
+            # what the monster struct's own pointers lead to (the part data of this monster): 0x300 bytes at each target
+            out["mon_ptrs"] = []
+            try:
+                mon0 = bytes.fromhex(out["monsters"][0]["struct"]) if out.get("monsters") else b""
+                seen = set()
+                for i0 in range(0, len(mon0) - 3, 4):
+                    v = struct.unpack_from("<I", mon0, i0)[0]
+                    if 0x400000 <= v < 0x40000000 and v % 4 == 0 and v not in seen and not (arr <= v < arr + STRIDE * MAX_SLOTS):
+                        seen.add(v)
+                        blk = g.read(v, 0x300)
+                        if blk and len(out["mon_ptrs"]) < 60:
+                            out["mon_ptrs"].append({"from": i0, "to": v, "data": blk.hex()})
+            except Exception:
+                log.exception("Hit-zone monster pointers failed")
             try:
                 out["chains"] = self._hz_chains(arr, slots, starts, vt, rng)
             except Exception:
@@ -2548,6 +2909,11 @@ class Reader(threading.Thread):
         except Exception:
             log.exception("Pointer search failed")
 
+    def _atlas_arr(self, a):
+        """a monster array was accepted: learn which fixed places in mhfo.dll lead to it (first slots, as the game's pointer often shows slot k)"""
+        if self.atlas is not None:
+            self.atlas.job("monster_array", [a + k * STRIDE for k in range(4)], depth=3, maxoff0=0x40, maxoff=0x400)
+
     def _quick_ok(self, arr, tbl, key):
         """Cheap check: does a valid monster sit in slot 0 of an array that starts at arr?"""
         g = self.g
@@ -2577,6 +2943,15 @@ class Reader(threading.Thread):
                 out.append(mon)
         return out, rej
 
+    def _new_array(self, arr, mons):
+        self._hpmax = {}
+        self._tr_st, self._tr_f, self._tr_full, self._hits = {}, {}, {}, {}
+        self._tev, self._act, self._seen = {}, {}, {}
+        self.__dict__.pop("_trip_now", None)
+        self.__dict__.pop("_prev8", None)
+        self._atlas_arr(arr)
+        log.info("Monster array 0x%X (game pointer), %d monster(s)", arr, len(mons))
+
     def read_monsters(self):
         """Monster list. The game's pointers are not reliable (the primary one flips between the real array, a slot
         inside it, static buffers and 0), so the array is chosen by checking its CONTENT and then kept (sticky)."""
@@ -2593,8 +2968,12 @@ class Reader(threading.Thread):
         cands = []
         mod_lo, mod_hi = base, base + g.mhfo[1]
         for p in reversed(ptrs):                       # the second pointer was the steadier one in the logs
-            if p and p > 0x10000 and not (mod_lo <= p < mod_hi):     # quest arrays live on the heap, never in mhfo.dll
+            if p and p > 0x10000 and not (p & 0xF) and not (mod_lo <= p < mod_hi):     # quest arrays live on the heap, never in mhfo.dll
                 cands.append(p)
+        if self.atlas is not None:                     # chains the Atlas has proven in earlier hunts (still validated by content below)
+            for p in reversed(self.atlas.candidates("monster_array")):
+                if p > 0x10000 and not (p & 0xF) and not (mod_lo <= p < mod_hi) and p not in cands:
+                    cands.insert(0, p)
         for p in list(cands):
             for k in range(1, 9):
                 if p - k * STRIDE > 0x10000:
@@ -2602,8 +2981,22 @@ class Reader(threading.Thread):
         seen_c = set()
         cands = [c for c in cands if not (c in seen_c or seen_c.add(c))]
         out, rej, arr, why = [], [], None, ""
+        # 0. the game's own pointer to the array. When it holds valid monsters nothing else is needed
+        auths = self._xored(ARRAY_BASE_RVA, ARRAY_KEY_RVA)
+        auths.sort(key=lambda a: a != self._arr)          # the array already in use first
+        for auth in auths:
+            # the game allocates the array on a 16-byte boundary. Anything else is the scrambling key or a mid-frame value,
+            # which can point at junk that looks like a monster (a Rathian in town, HP 28190, sizes of 257%)
+            if auth & 0xF or mod_lo <= auth < mod_hi:
+                continue
+            o0, r0 = self._parse(auth, tbl, key)
+            if o0:
+                out, rej, arr = o0, r0, auth
+                if auth != self._arr:
+                    self._new_array(auth, o0)
+                break
         # 1. keep the array that worked, as long as it still holds valid monsters
-        if self._arr and not (mod_lo <= self._arr < mod_hi):
+        if arr is None and self._arr and not (mod_lo <= self._arr < mod_hi):
             out, rej = self._parse(self._arr, tbl, key)
             if out:
                 arr = self._arr
@@ -2628,6 +3021,7 @@ class Reader(threading.Thread):
                     o2, r2 = self._parse(alt, tbl, key)
                     if o2:
                         log.info("Monster array switched 0x%X -> 0x%X (%d monster(s) there)", self._arr, alt, len(o2))
+                        self._atlas_arr(alt)
                         out, rej, arr = o2, r2, alt
                         self._hpmax = {}
                         self._alt, self._alt_t = None, 0.0
@@ -2662,6 +3056,7 @@ class Reader(threading.Thread):
                     self._tr_st, self._tr_f, self._tr_full, self._hits = {}, {}, {}, {}
                     self._tev = {}
                     trace.info("=== QUEST / ARRAY START 0x%X, %d monster(s), timer %s", c, len(o2), self.timer)
+                    self._atlas_arr(c)
                     log.info("Monster array found at 0x%X (pointers %s), %d monster(s)", c,
                              [hex(x) if x else x for x in ptrs], len(o2))
                     break
@@ -2683,8 +3078,7 @@ class Reader(threading.Thread):
             if seen[k] >= 2:
                 stable.append(m)
         self._seen = seen
-        self._track_trap(stable)
-        self._track_active(stable, now)
+        self._track_exact(stable, now)
         self._log_timer_events(stable, now)
         if tracing():
             self._trace_monsters(stable, now)
@@ -2714,6 +3108,154 @@ class Reader(threading.Thread):
             log.info("Monsters: %s", ", ".join("slot %d id %d size %s%% hp %d/%d" % (
                 m["slot"], m["id"], m.get("size"), m["cur"], m["max"]) for m in monsters) or "(none)")
 
+    @staticmethod
+    def _hz_values_ok(b):
+        """7 rows of 10 bytes (unk, cut, impact, shot, fire, water, ice, thunder, dragon, stun) that look like hit-zone values
+        and not like other memory."""
+        for i in range(0, 70, 10):
+            # cut / impact / shot / stun may be any byte (Lavasioth has 200 stun); the elements tell real rows from junk
+            el = struct.unpack_from("<5b", b, i + 4)
+            if any(v < -100 or v > 125 for v in el):
+                return False
+        return True
+
+    def read_hitzones(self, arr, slot, mid):
+        """Hit-zone rows of one monster: [(part, hzv, count, part_health, cut, impact, shot, fire, water, ice, thunder, dragon, stun)].
+        Same filter as Relial's viewer (is_real). Returns None when the data is not there (yet)."""
+        g = self.g
+        base = g.mhfo[0]
+        self.hz_note = ""
+        mon = g.read(arr + slot * STRIDE, STRIDE)
+        if not mon or len(mon) < STRIDE or mon[3] != mid:
+            self.hz_note = "monster struct not readable"
+            return None
+        key = struct.unpack_from("<H", mon, 0xC)[0]
+        blk = g.read(base + HZ_VALUES_RVA, HZ_VALUES_N * HZ_VALUES_SIZE)
+        ent = None                                  # live entry: only exists while the game overrides this monster's values
+        if blk and len(blk) >= HZ_VALUES_N * HZ_VALUES_SIZE:
+            for i in range(HZ_VALUES_N):
+                e = blk[i * HZ_VALUES_SIZE:(i + 1) * HZ_VALUES_SIZE]
+                if e[0] == mid and struct.unpack_from("<H", e, 2)[0] == key:
+                    ent = e
+                    break
+        form = struct.unpack_from("<b", mon, HZ_FORM_OFF)[0]
+        stat = None                                 # the normal values: 7 rows of the monster's current form
+        tb = None
+        q, qhead = self.quest_object()
+        root = g.u32(base + HZ_ROOT_RVA)
+
+        def okp(v):
+            return bool(v) and 0x10000 < v < 0x7FFFFFFF
+        chain = None
+        if okp(q) and okp(root):
+            pa = struct.unpack_from("<I", qhead, 0x4C)[0]
+            lst = g.u32(root + 0x17C)
+            sb = g.read(pa + 0x5C, 1) if okp(pa) else None
+            if okp(lst) and sb:
+                t = g.u32(lst + ((struct.unpack("<b", sb)[0] + mid * 0x2F) * 4) + 0xC)
+                if okp(t):
+                    chain = t
+        cached = self._hz_tb.get((mid, arr))
+        if 0 <= form < 8:
+            for cand in ((chain, cached) if chain != cached else (chain,)):
+                if not cand:
+                    continue
+                blk7 = g.read(cand + form * 70, 70)
+                if blk7 and len(blk7) == 70 and self._hz_values_ok(blk7):
+                    stat = blk7
+                    if cand == chain:
+                        self._hz_tb[(mid, arr)] = chain       # a table that looks right: remember where it is
+                    break
+            if stat is None and (q, root, chain) != self._hz_bad:
+                self._hz_bad = (q, root, chain)
+                log.warning("Hit-zone table not valid: [mhfo+0x%X]=0x%X [mhfo+0x%X]=0x%X table=0x%X cached=0x%X form=%d", HZ_Q_RVA,
+                            q or 0, HZ_ROOT_RVA, root or 0, chain or 0, cached or 0, form)
+        ptr = g.u32(base + HZ_INFO_RVA + mid * HZ_INFO_STRIDE)
+        if (ent is None and stat is None) or not ptr or ptr < 0x10000:
+            why = "no values for id %d key 0x%X (live entry: no, normal table: %s)" % (
+                mid, key, "pointers %X/%X/%X" % (q or 0, root or 0, 0) if stat is None else "ok")
+            if ent is not None or stat is not None:
+                why = "no hit-zone array pointer for id %d (0x%X)" % (mid, ptr or 0)
+            # the red note only when it stays unreadable: a quest that is still loading has no table yet
+            if time.time() - self._hz_fail_since.setdefault(mid, time.time()) >= 3.0:
+                self.hz_note = why
+            if why != self._hz_last_note:
+                self._hz_last_note = why
+                log.warning("Hit-zone data missing: %s", why)
+            return None
+        self._hz_fail_since.pop(mid, None)
+        infos = []
+        for i in range(160):
+            raw = g.read(ptr + i * 0x28, 0x28)
+            if not raw or len(raw) < 0x28:
+                break
+            u0 = struct.unpack_from("<H", raw, 0)[0]
+            if u0 == 0xFFFF:
+                break
+            infos.append((u0,) + struct.unpack_from("<3H", raw, 2) + (raw[8:12],))
+        c1, c3 = mon[HZ_CHECK1_OFF], struct.unpack_from("<H", mon, HZ_CHECK3_OFF)[0]
+        rows, skip = {}, 0
+        for u0, sv, hz, pi, fl in infos:
+            if skip:
+                skip -= 1
+                continue
+            if u0 == 0x7D:
+                if sv & c3:
+                    skip = hz
+                continue
+            if not ((c1 != 0 or fl[2] & 0x12 == 0) and (fl[2] & 0x8 == 0 or (c1 != 0 and fl[3] & 1 == 0))
+                    and fl[1] & 0x4 == 0 and (c1 != 0 or fl[0] & 0x4 == 0) and fl[1] & 0x12 == 0):
+                continue
+            if hz > 6 or pi > 15:
+                continue
+            k = (pi, hz)
+            if k in rows:
+                rows[k][2] += 1 + (sv if sv < 16 else 0)
+            else:
+                hp = struct.unpack_from("<h", mon, 0x358 + pi * 8)[0]
+                v = struct.unpack_from("<BBBBbbbbbB", ent, (hz + 2) * 10) if ent is not None else \
+                    struct.unpack_from("<BBBBbbbbbB", stat, hz * 10)
+                rows[k] = [pi, hz, 1 + (sv if sv < 16 else 0), hp] + list(v[1:])
+        if not rows:
+            self.hz_note = "no valid hit-zone entries (%d read, check1=%d check3=0x%X)" % (len(infos), c1, c3)
+            if self.hz_note != self._hz_last_note:
+                self._hz_last_note = self.hz_note
+                log.warning("Hit-zone data missing: %s", self.hz_note)
+        elif self._hz_last_note != "ok%d" % mid:
+            self._hz_last_note = "ok%d" % mid
+            log.info("Hit zones read for id %d: %d rows from %d entries (key 0x%X, form %d, %s values)", mid, len(rows), len(infos), key, form,
+                     "live" if ent is not None else "normal-table")
+        return [tuple(rows[k]) for k in sorted(rows)]
+
+    def _hz_refresh(self, mons, now):
+        st = self.settings
+        if st is None or not getattr(st, "hz_table", False) or not mons or not self._arr:
+            if self.hz:
+                self.hz = {}
+            return
+        if now - self._hz_t < 0.5:
+            return
+        self._hz_t = now
+        out, n = {}, 0
+        for m in mons:
+            row = self.monsters.get(m["id"], ("", 0, 0, 1))
+            if not row[3] or n >= 4:
+                continue
+            try:
+                r = self.read_hitzones(self._arr, m["slot"], m["id"])
+            except Exception:
+                log.exception("Hit-zone read failed")
+                r = None
+            if r:
+                out[m["slot"]] = {"id": m["id"], "rows": r, "arr": self._arr}
+                n += 1
+            else:                                      # a failed read keeps the last good table of the same monster
+                old = self.hz.get(m["slot"])
+                if old and old["id"] == m["id"] and old.get("arr") == self._arr:
+                    out[m["slot"]] = old
+                    n += 1
+        self.hz = out
+
     def run(self):
         log.info("Reader thread started; waiting for %s", TARGET_PROC)
         while True:
@@ -2732,6 +3274,8 @@ class Reader(threading.Thread):
                 self.timer = self.read_timer()
                 self.retcd = self.read_return(self.timer)
                 now = time.time()
+                if self.atlas is not None:
+                    self.atlas.snap(self, mons)
                 if mons:
                     self._good, self._good_t = mons, now
                     self._set("ok", mons)
@@ -2748,6 +3292,7 @@ class Reader(threading.Thread):
                         self._set("game running, no quest")
                     else:
                         self._set("ok", [])
+                self._hz_refresh(mons if mons else self._good, now)
                 if self.debug:
                     print(self.state)
             except Exception as e:
@@ -2766,6 +3311,8 @@ class Reader(threading.Thread):
 # Overlay window (tkinter, standard library) - two styles drawn on one canvas
 # ----------------------------------------------------------------------------------------------
 DEMO_TIMER = (90000, 90000 - 1658)
+DEMO_HZ = [(0, 0, 2, 336, 45, 55, 35, 10, 10, 20, 35, 0, 25), (1, 1, 1, 336, 35, 40, 25, 5, 5, 15, 30, 0, 20),
+           (2, 2, 5, 0, 25, 40, 20, 5, 5, 10, 25, 0, 15)]
 DEMO_MONSTERS = [
     {"slot": 0, "id": 27, "cur": 1600, "max": 1600, "size": 115, "pdur": 240,
      "st": {"poison": (120, 300), "para": (0, 200), "stun": (70, 150), "sleep": (45, 220), "tranq": (0, 100)},
@@ -2799,6 +3346,14 @@ class OverlayWindow:
         self._last_status = None
         self._last_fg = None
         self.hide_until = 0.0
+        self.view_index = 0           # large_view = one: which monster is shown in full
+        self._cycle_down = False
+        self.hzw = None              # hit-zone table window (created on first use)
+        self._hz_sig = None
+        self._hz_geo = None
+        self._hz_base = {}           # slot -> first values seen (to colour what changed, e.g. when it enrages)
+        self._hz_vis = False
+        self._hz_stack = None
         self.shot = KeyWatcher() if os.name == "nt" else None
         self.root = tk.Tk()
         self.root.withdraw()
@@ -3100,6 +3655,13 @@ class OverlayWindow:
                 if self.visible:
                     self.root.withdraw()
                     self.visible = False
+            if self.s.large_view == "one" and self.shot is not None:
+                down = self.shot.poll(self.s.cycle_key)
+                # only with the game in front (the key is typed normally elsewhere); one step per press
+                if down and not self._cycle_down and (self.reader is None or self.reader.g.foreground_kind() == "game"):
+                    self.view_index += 1
+                    log.info("Cycle key: next monster (%d)", self.view_index)
+                self._cycle_down = down
             self.root.after(8, self._fast_poll)
         except self.tk.TclError:
             pass
@@ -3132,7 +3694,204 @@ class OverlayWindow:
             log.exception("Could not change the overlay stacking")
             self.root.attributes("-topmost", True)
 
+    # ---- hit-zone table window ---------------------------------------------------------------
+    def _hz_make(self):
+        tk, tkfont = self.tk, self.tkfont
+        w = tk.Toplevel(self.root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.configure(bg=TRANS)
+        try:
+            w.attributes("-transparentcolor", TRANS)
+        except tk.TclError:
+            pass
+        fam = "Consolas"
+        try:
+            if fam not in tkfont.families(self.root):
+                fam = "Courier New"
+        except tk.TclError:
+            fam = "Courier"
+        self.hz_font = tkfont.Font(root=self.root, family=fam, size=self.s.hz_size)
+        self.hz_cv = tk.Canvas(w, width=10, height=10, bg=TRANS, highlightthickness=0)
+        self.hz_cv.pack()
+        self.hzw = w
+        w.update_idletasks()
+        if os.name == "nt":
+            hwnd = u32.GetParent(w.winfo_id()) or w.winfo_id()
+            ex = u32.GetWindowLongW(hwnd, -20)
+            u32.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20 | 0x80 | 0x08000000)
+            # not owned by the main overlay window: that one is hidden (withdrawn) whenever no monster is shown
+            setptr = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+            setptr(hwnd, -8, 0)
+        log.info("Hit-zone window created (font %s %d pt)", fam, self.s.hz_size)
+
+    def _hz_hide(self):
+        if self.hzw is not None and self._hz_vis:
+            self.hzw.withdraw()
+            self._hz_vis = False
+
+    def _part_names(self, mid, name, parts):
+        """{part number as text: label} for one monster from f5_part_names.json (created / completed on the way: parts without a
+        name get their number, so the file shows what there is to name)."""
+        path = os.path.join(os.path.dirname(os.path.abspath(self.s.path)), PART_NAMES_FILE)
+        now = time.time()
+        if now - getattr(self, "_pn_chk", 0) > 2.0 or not hasattr(self, "_pn"):
+            self._pn_chk = now
+            try:
+                mt = os.path.getmtime(path)
+            except OSError:
+                mt = None
+            if mt != getattr(self, "_pn_mt", 0) or not hasattr(self, "_pn"):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        self._pn = json.load(f)
+                except (OSError, ValueError):
+                    self._pn = json.loads(json.dumps(DEFAULT_PART_NAMES))
+                self._pn_mt = mt
+        if str(mid) not in self._pn:                  # a monster that has a built-in list gets it, others start empty
+            self._pn[str(mid)] = json.loads(json.dumps(DEFAULT_PART_NAMES.get(str(mid), {"monster": name, "parts": {}})))
+            self._pn_new = True
+        ent = self._pn[str(mid)]
+        pm = ent.setdefault("parts", {})
+        db = monster_data(mid).get("parts") or []
+        builtin = DEFAULT_PART_NAMES.get(str(mid), {}).get("parts", {})
+        labels, added = {}, False
+        for p in (str(x) for x in parts):
+            named = part_name(mid, int(p)) or ("Part %d" % (int(p) + 1) if int(p) < len(db) else p)
+            have = pm.get(p)
+            old_bad = have is not None and (have.strip() in ("", "-", "?", "？") or (int(p) < len(db) and have == db[int(p)][0]))
+            if have is None or have == p or have == builtin.get(p) or old_bad:      # not a name typed by the user
+                if have != named:
+                    pm[p] = named
+                    added = True
+            labels[p] = pm[p]
+        if added or getattr(self, "_pn_new", False) or not os.path.exists(path):
+            self._pn_new = False
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(self._pn, f, indent=1, ensure_ascii=False)
+                self._pn_mt = os.path.getmtime(path)
+            except OSError:
+                log.exception("Could not write %s", path)
+        return labels
+
+    def _hz_lines(self, state):
+        """[(text, tag)] for every large monster that has hit-zone data; a one-line note when there is none."""
+        data = {0: {"id": 27, "rows": DEMO_HZ}} if (self.s.preview or self.reader is None) else (self.reader.hz or {})
+        out = []
+        for m in state:
+            d = data.get(m["slot"])
+            if not d or not d["rows"]:
+                continue
+            name = self.table.get(m["id"], (f"#{m['id']}",))[0]
+            try:
+                pn = self._part_names(m["id"], name, sorted({r[0] for r in d["rows"]}))
+            except Exception:
+                log.exception("Part names failed")
+                pn = {}
+            labels = {r[0]: str(pn.get(str(r[0]), r[0])) for r in d["rows"]}
+            zn = monster_data(m["id"]).get("zones") or []
+            zone = lambda h: zn[h] if h < len(zn) else str(h)
+            zw = max([3] + [len(zone(r[1])) for r in d["rows"]])
+            widths = (max([4] + [len(v) for v in labels.values()]), zw, 5, 6, 3, 6, 4, 4, 5, 3, 7, 6, 4)
+            head = HZ_COLUMNS[0].ljust(widths[0]) + " " + " ".join(h.rjust(w) for h, w in zip(HZ_COLUMNS[1:], widths[1:]))
+            dup = sum(1 for x in state if x["id"] == m["id"] and data.get(x["slot"])) > 1
+            out.append((name + (f"  (#{m['slot']})" if dup else ""), "name"))
+            out.append((head, "head"))
+            base = self._hz_base.setdefault((m["slot"], m["id"], d.get("arr")), {(r[0], r[1]): r[4:] for r in d["rows"]})
+            for r in d["rows"]:
+                txt = labels[r[0]].ljust(widths[0]) + " " + " ".join(
+                    str(v).rjust(w) for v, w in zip((zone(r[1]),) + tuple(r[2:]), widths[1:]))
+                tag = "brk" if r[3] <= 0 else ("chg" if base.get((r[0], r[1]), r[4:]) != r[4:] else "")
+                out.append((txt, tag))
+            out.append(("", ""))
+        while out and out[-1][0] == "":
+            out.pop()
+        if not out and not (self.s.preview or self.reader is None):
+            note = getattr(self.reader, "hz_note", "")
+            if note and any(self.table.get(m["id"], ("", 0, 0, 0))[3] for m in state):
+                out.append(("Hit zones: " + note, "brk"))
+        return out
+
+    @staticmethod
+    def _hz_columns(lines, max_rows):
+        """Pack the per-monster blocks (separated by an empty line) into columns of at most max_rows lines."""
+        blocks, cur = [], []
+        for ln in lines:
+            if ln[0]:
+                cur.append(ln)
+            elif cur:
+                blocks.append(cur)
+                cur = []
+        if cur:
+            blocks.append(cur)
+        cols = [[]]
+        for b in blocks:
+            if cols[-1] and len(cols[-1]) + 1 + len(b) > max_rows:
+                cols.append([])
+            cols[-1] += ([("", "")] if cols[-1] else []) + b
+        return cols
+
+    def _hz_update(self, origin, state, game_hwnd=None):
+        s = self.s
+        lines = self._hz_lines(state) if s.hz_table else []
+        if not lines:
+            self._hz_hide()
+            return
+        if self.hzw is None:
+            self._hz_make()
+        sig = (s.version, tuple(lines), origin[3])
+        if sig != self._hz_sig:
+            self._hz_sig = sig
+            self.hz_font.configure(size=s.hz_size)
+            cv, f = self.hz_cv, self.hz_font
+            cv.delete("all")
+            cw, ch = f.measure("0"), f.metrics("linespace")
+            cols = {"name": "#ffd24a", "head": "#8fc4ff", "chg": "#ff9a3c", "brk": "#ff6060", "": "#ffffff"}
+            x0, rows = 0, 1
+            for col in self._hz_columns(lines, max(8, (origin[3] - 6) // max(1, ch))):    # side by side when too tall
+                for i, (txt, tag) in enumerate(col):
+                    x, y = x0 + 3, 2 + i * ch
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):       # black outline, like the overlay text
+                        cv.create_text(x + dx, y + dy, text=txt, anchor="nw", font=f, fill="#000000")
+                    cv.create_text(x, y, text=txt, anchor="nw", font=f, fill=cols.get(tag, "#ffffff"))
+                x0 += (max(len(t) for t, _ in col) + 3) * cw
+                rows = max(rows, len(col))
+            w = x0 - 3 * cw + 8
+            h = rows * ch + 6
+            cv.config(width=w, height=h)
+            self._hz_size = (w, h)
+            try:
+                self.hzw.attributes("-alpha", s.hz_opacity / 100.0)
+            except self.tk.TclError:
+                pass
+        W, H = self._hz_size
+        ox, oy, gw, gh = origin
+        geo = "%dx%d+%d+%d" % (W, H, ox + int((gw - W) * s.hz_x / 100), oy + int((gh - H) * s.hz_y / 100))
+        if geo != self._hz_geo:
+            self._hz_geo = geo
+            self.hzw.geometry(geo)
+        if not self._hz_vis:
+            self.hzw.deiconify()
+            self._hz_vis = True
+            self._hz_stack = None
+        key = ("game", game_hwnd) if game_hwnd else ("top",)
+        if key != self._hz_stack:
+            self._hz_stack = key
+            try:
+                if game_hwnd:
+                    top = u32.GetParent(self.hzw.winfo_id()) or self.hzw.winfo_id()
+                    self.hzw.attributes("-topmost", False)
+                    setptr = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+                    setptr(top, -8, game_hwnd)
+                    u32.SetWindowPos(top, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
+                else:
+                    self.hzw.attributes("-topmost", True)
+            except Exception:
+                log.exception("Could not stack the hit-zone window")
+
     def hide(self, why=""):
+        self._hz_hide()
         if self.visible:
             self.root.withdraw()
             self.visible = False
@@ -3157,6 +3916,7 @@ class OverlayWindow:
                 return
         if s.preview or self.reader is None:
             state, status = DEMO_MONSTERS, "preview"
+
         else:
             snap = self.reader.snapshot()
             status = snap["status"]
@@ -3164,7 +3924,14 @@ class OverlayWindow:
         if status != self._last_status:
             log.info("Overlay sees reader status: %s", status)
             self._last_status = status
+        live = None if (s.preview or self.reader is None) else getattr(self.reader, "in_quest", None)
+        if live is False:
+            self._hz_base.clear()       # next quest: compare its hit zones with its own first values
+        if s.only_in_quest and live is False:
+            state = []                  # town: the last quest's monsters are still in memory
         entries = build_entries(state, self.table, s) if state else []
+        if state:
+            state = apply_view(entries, state, self.table, s, self.view_index)      # state: whose hit-zone table to show
         retcd = None if (s.preview or self.reader is None or not s.show_return_timer) else self.reader.retcd
         if retcd is not None:
             sec = max(0, retcd) // 30
@@ -3172,8 +3939,12 @@ class OverlayWindow:
             self.timer_str = (f"{tt}   " if tt else "") + f"Return {sec // 60}:{sec % 60:02d}"
         else:
             self.timer_str = timer_text(DEMO_TIMER if (s.preview or self.reader is None) else self.reader.timer, s)
-        in_quest = True if (s.preview or self.reader is None) else bool(snap["monsters"])
-        timer_only = bool(s.timer_always and self.timer_str and not entries and in_quest)
+        # the quest clock itself (fixed address, always right) says a quest is running: a monster list that is empty for a
+        # moment (all dead, next one spawning, a swarm quest) must not hide the timer
+        if live is False and s.only_in_quest:
+            self.timer_str = ""
+        timer_only = bool(s.timer_always and self.timer_str and not entries
+                          and (s.preview or self.reader is None or live is True))
         show = bool(entries) or retcd is not None or timer_only
         origin = self._origin() if show else None
         if origin != self._last_origin:
@@ -3212,6 +3983,13 @@ class OverlayWindow:
             self._stack_key = None
             log.info("Overlay shown, geometry %s", geo)
         self._stack()
+        gh_ = self._stack_key[1] if self._stack_key and self._stack_key[0] == "game" else None
+        try:
+            self._hz_update(origin, state, gh_)
+        except self.tk.TclError:
+            raise
+        except Exception:
+            log.exception("Hit-zone table failed")
 
     def tick(self):
         if self.stop:
@@ -3234,7 +4012,7 @@ class OverlayWindow:
 
 
 # ----------------------------------------------------------------------------------------------
-# Console menu: "type a key, press Enter". Paged (10 commands per page) or all options in one list.
+# Console menu: "type a key, press Enter". Paged (grouped pages) or all options in one list.
 # ----------------------------------------------------------------------------------------------
 BANNER = """\
 ███████╗███████╗ ░█████╗░██╗░░░██╗███████╗██████╗░██╗░░░░░░█████╗░██╗░░░██╗
@@ -3286,7 +4064,7 @@ def _S(key, kind, label, mapping, lo=0, hi=100):
 
 
 PAGES = [
-    ("Display", [
+    ('Display', [
         _T("o", "enabled", "overlay on / off"),
         _T("m", "show_small_monsters", "small monsters"),
         _T("z", "show_size", "monster size %"),
@@ -3297,8 +4075,10 @@ PAGES = [
         _T("d", "hide_dead_small", "hide dead small monsters"),
         _C("t", "style", "style", ["lvdew", "alexander"]),
         _T("v", "preview", "preview with fake monsters (to place the overlay)"),
+        _C("mv", "large_view", "several large monsters: statuses / tables of all, or one at a time", ["all", "one"]),
+        {"key": "mk", "type": "text", "attr": "cycle_key", "label": "cycle key for 'one at a time', e.g. F8, Ctrl+Tab"},
     ]),
-    ("Look and position", [
+    ('Look and position', [
         _N("f", "@fontsize", "text size (lvdew points / alexander pixels)", int, 6, 96),
         _C("w", "preset", "position preset (custom = use x and y)", PRESETS_LIST),
         _N("x", "x", "custom position X in % of the game window (100 = right)", float, 0, 100),
@@ -3310,7 +4090,7 @@ PAGES = [
         _N("b", "lv_bar_width", "lvdew: bar width in pixels", int, 20, 1200),
         _N("g", "lv_bar_height", "lvdew: bar height in pixels", int, 2, 60),
     ]),
-    ("Colours (name like red / gold, or #rrggbb)", [
+    ('Colours (name or #rrggbb) and opacity 0-100', [
         _S("tc", "color", "text colour", {"lvdew": "lv_text_color", "alexander": "colors.text_color"}),
         _S("tcc", "color", "text colour in the capture range",
            {"lvdew": "lv_text_capture_color", "alexander": "colors.capture_text_color"}),
@@ -3323,8 +4103,6 @@ PAGES = [
         _S("bb", "color", "lvdew: empty part of the HP bar", {"lvdew": "lv_bar_back_color"}),
         _S("sc", "color", "lvdew: text shadow colour", {"lvdew": "lv_shadow_color"}),
         _S("fc", "color", "lvdew: frame colour", {"lvdew": "lv_frame_color"}),
-    ]),
-    ("Opacity 0-100 (in between = dither)", [
         _S("op", "opacity", "whole overlay (the only way to fade the text)",
            {"lvdew": "lv_opacity", "alexander": "window_opacity"}, 20, 100),
         _S("bgo", "opacity", "boxes (lvdew: optional box, 0 = none)",
@@ -3334,80 +4112,83 @@ PAGES = [
         _S("bbo", "opacity", "lvdew: empty part of the HP bar", {"lvdew": "lv_bar_back_opacity"}),
         _S("fo", "opacity", "lvdew: frame", {"lvdew": "lv_frame_opacity"}),
     ]),
-    ("When to show / system", [
+    ('Status build-ups and how they look', [
+        _C("st", "status_mode", "show status build-ups: off / active (only above 0) / all", ["off", "active", "all"]),
+        _T("sp", "st_poison", "poison"),
+        _T("sa", "st_para", "paralysis"),
+        _T("ss", "st_sleep", "sleep"),
+        _T("sk", "st_stun", "Stun"),
+        _T("sq", "st_tranq", "tranquilizer"),
+        _T("rb", "st_rage_meter", "rage build-up while the monster is calm (Rage 120/300)"),
+        _T("sv", "status_invalid", "in mode all: also show statuses the monster does not have, as '-'"),
+        _T("sm", "show_multipliers", "attack / defense multiplier"),
+        _T("se", "show_effective_hp", "effective HP (HP / defense multiplier)"),
+        _T("sl", "st_percent", "build-up % (Para 100/200 (50%))"),
+        _C("sj", "st_percent_hide", "hide the % at: none / zero (0%) / full (100%) / both", ["none", "zero", "full", "both"]),
+        _T("sd", "st_names", "status names (off = icons and numbers only)"),
+        _C("si", "status_icons", "status icons: off / always / active (only while running)", ["off", "always", "active"]),
+        _T("so", "icon_outline", "black outline of the status icons"),
+        {"key": "ls", "type": "text", "attr": "status_layout", "label": "status lines, e.g. poison,para|stun,enrage,trip|parts"},
+        _T("cq", "capture_needs_tranq", "capture state only for monsters that can be tranquilized"),
+        _T("cu", "capture_skip_untrappable", "no capture state for monsters that cannot be trapped (elder dragons, list in ini)"),
+    ]),
+    ('Timers: statuses, traps, trips, quest', [
+        _T("sz", "st_active_timers", "active state timers (sleep / para): master switch"),
+        _T("sw", "st_sleep_timer", "sleep timer (time since it fell asleep)"),
+        _T("sy", "st_para_timer", "paralysis timer (time since it was paralysed)"),
+        _T("sg", "st_stun_timer", "Stun timer"),
+        _T("sn", "st_enrage_timer", "enrage timer"),
+        _T("sf", "st_flash_timer", "flash timer"),
+        _T("sx", "st_pitfall_timer", "pitfall timer"),
+        _T("su", "st_shock_timer", "shock trap timer"),
+        _T("sr", "st_trip_timer", "trip timer (monster tripped or fallen: seconds left)"),
+        _T("tm", "show_timer", "quest timer"),
+        _C("td", "timer_direction", "quest timer counts up (elapsed) / down (time left)", ["up", "down"]),
+        _T("cm", "show_return_timer", "return countdown after the quest"),
+        _T("tw", "timer_always", "show the timer even when no monster is present (quests only)"),
+    ]),
+    ('Parts and hit-zone table', [
+        _T("sb", "show_parts", "break-part health with part names"),
+        _T("bk", "broken_hp", "broken parts keep health + stagger count instead of BROKEN"),
+        _T("ht", "hz_table", "hit-zone table of the large monsters (own window; orange = values changed, red = part broken)"),
+        _N("hx", "hz_x", "table window position X in % of the game window (100 = right)", float, 0, 100),
+        _N("hy", "hz_y", "table window position Y in % of the game window", float, 0, 100),
+        _N("hf", "hz_size", "table text size in points", int, 6, 40),
+        _N("hq", "hz_opacity", "table window opacity in % (20-100)", int, 20, 100),
+    ]),
+    ('Starting the game', [
+        _T("gs", "autostart", "start the game with this program (if not running)"),
+        {"key": "ge", "type": "text", "attr": "game_exe", "label": "game path (full path of mhf.exe)"},
+        {"key": "gu", "type": "text", "attr": "username", "label": "login name"},
+        {"key": "gp", "type": "text", "attr": "password", "label": "password (kept as plain text in the ini)",
+           "secret": True},
+        _N("gf", "user_field", "launcher field number for the name (0 = automatic, see log)", int, 0, 30),
+        _C("gm", "login_mode", "login: fill = fill the fields, autolc = /AUTOLC", ["fill", "autolc"]),
+        {"key": "go", "type": "action", "attr": "", "label": "start the game now (if it is not running)"},
+        {"key": "xg", "type": "action", "act": "kill_game", "attr": "",
+           "label": "FORCE STOP the game (mhf.exe) now, also when it is frozen; the overlay keeps running"},
+        {"key": "ws", "type": "startup", "attr": "", "label": "start this overlay program when Windows starts (current user)"},
+    ]),
+    ('Window, system and logs', [
         _T("j", "only_in_quest", "hide the overlay outside quests (town)"),
         _T("a", "only_when_focused", "only while the game window is focused"),
+        _C("ot", "stack_mode", "overlay stacking: game = only above the game window / always = on top of all", ["game", "always"]),
         _T("sh", "hide_on_screenshot", "hide while taking screenshots"),
+        _T("ic", "show_icons", "crown / capture / dead icons (lvdew style)"),
+        _N("is", "lv_icon_size", "icon size in pixels (0 = automatic)", int, 0, 64),
+        _N("u", "@interval", "read / redraw interval in ms (lower = faster)", int, 10, 2000),
         _T("cl", "clear_screen", "clear this console after every command"),
         _T("bn", "banner", "text art title above the menu"),
         _T("ms", "show_messages", "status messages in the console (waiting for mhf.exe, game running, ok ...)"),
         _T("ad", "run_as_admin", "ask for Administrator when started (next start)"),
-        _N("u", "@interval", "read / redraw interval in ms (lower = faster)", int, 10, 2000),
+        {"key": "la", "type": "logall", "attr": "", "label": "ALL logs on / off at once (normal log + trace file + hit-zone research dump)"},
+        _T("i", "log", "normal log file (f5_overlay.log): small, enough for most problems"),
+        _T("tr", "trace_log", "trace file with EVERY monster field change (f5_overlay_trace.log, big: ~10 MB per hunt)"),
+        _T("df", "diag_fields", "read the extra monster fields the trace file needs (only used while the trace is on)"),
+        _C("lv", "log_level", "log detail: info / debug (debug also logs every change of the monster list)", ["info", "debug"]),
+        _T("hz", "hz_dump", "hit-zone research dump at quest start (f5_hitzone_dump.json, one time, scans the game memory ~40 s)"),
     ]),
 ]
-PAGES.append(("Icons and starting the game with the overlay", [
-    _T("ic", "show_icons", "crown / capture / dead icons (lvdew style)"),
-    _N("is", "lv_icon_size", "icon size in pixels (0 = automatic)", int, 0, 64),
-    _T("gs", "autostart", "start the game with this program (if not running)"),
-    {"key": "ge", "type": "text", "attr": "game_exe", "label": "game path (full path of mhf.exe)"},
-    {"key": "gu", "type": "text", "attr": "username", "label": "login name"},
-    _N("gf", "user_field", "launcher field number for the name (0 = automatic, see log)", int, 0, 30),
-    {"key": "gp", "type": "text", "attr": "password", "label": "password (kept as plain text in the ini)",
-     "secret": True},
-    _C("gm", "login_mode", "login: fill = fill the fields, autolc = /AUTOLC", ["fill", "autolc"]),
-    {"key": "go", "type": "action", "attr": "", "label": "start the game now (if it is not running)"},
-]))
-PAGES.append(("Status build-ups (poison, para, sleep, Stun, tranq), multipliers and quest timer", [
-    _C("st", "status_mode", "show status build-ups: off / active (only above 0) / all", ["off", "active", "all"]),
-
-    _T("sp", "st_poison", "poison"),
-    _T("sa", "st_para", "paralysis"),
-    _T("ss", "st_sleep", "sleep"),
-    _T("sk", "st_stun", "Stun"),
-    _T("sq", "st_tranq", "tranquilizer"),
-    _T("sm", "show_multipliers", "attack / defense multiplier"),
-    _T("se", "show_effective_hp", "effective HP (HP / defense multiplier)"),
-    _T("sv", "status_invalid", "in mode all: also show statuses the monster does not have, as '-'"),
-]))
-PAGES.append(("Status display: build-up %, icons", [
-    _T("sb", "show_parts", "break-part health numbers (experimental)"),
-    _T("sl", "st_percent", "build-up % (Para 100/200 (50%))"),
-    _T("sd", "st_names", "status names (off = icons and numbers only)"),
-    _T("so", "icon_outline", "black outline of the status icons"),
-    {"key": "ls", "type": "text", "attr": "status_layout", "label": "status lines, e.g. poison,para|stun,enrage,trip|parts"},
-    _C("sj", "st_percent_hide", "hide the % at: none / zero (0%) / full (100%) / both", ["none", "zero", "full", "both"]),
-    _C("si", "status_icons", "status icons: off / always / active (only while running)", ["off", "always", "active"]),
-]))
-PAGES.append(("Status timers: sleep, para, Stun, enrage", [
-    _T("sz", "st_active_timers", "active state timers (sleep / para): master switch"),
-    _T("sw", "st_sleep_timer", "sleep timer (time since it fell asleep)"),
-    _T("sy", "st_para_timer", "paralysis timer (time since it was paralysed)"),
-    _T("sn", "st_enrage_timer", "enrage timer"),
-    _T("sg", "st_stun_timer", "Stun timer"),
-]))
-PAGES.append(("Flash, trap timers and capture state", [
-    _T("sf", "st_flash_timer", "flash timer"),
-    _T("sx", "st_pitfall_timer", "pitfall timer"),
-    _T("su", "st_shock_timer", "shock trap timer"),
-    _T("sr", "st_trip_timer", "trip timer (monster stumbles / is held about 16.5 s)"),
-    _T("cq", "capture_needs_tranq", "capture state only for monsters that can be tranquilized"),
-    _T("cu", "capture_skip_untrappable", "no capture state for monsters that cannot be trapped (elder dragons, list in ini)"),
-]))
-PAGES.append(("Logs (la = all logs on / off at once)", [
-    {"key": "la", "type": "logall", "attr": "", "label": "ALL logs on / off at once (normal log + trace file + hit-zone research dump)"},
-    _T("i", "log", "normal log file (f5_overlay.log): small, enough for most problems"),
-    _T("tr", "trace_log", "trace file with EVERY monster field change (f5_overlay_trace.log, big: ~10 MB per hunt)"),
-    _T("df", "diag_fields", "read the extra monster fields the trace file needs (only used while the trace is on)"),
-    _C("lv", "log_level", "log detail: info / debug (debug also logs every change of the monster list)", ["info", "debug"]),
-    _T("hz", "hz_dump", "hit-zone research dump at quest start (f5_hitzone_dump.json, one time, scans the game memory ~40 s)"),
-]))
-PAGES.append(("Quest timers and window", [
-    _T("tm", "show_timer", "quest timer"),
-    _C("td", "timer_direction", "quest timer counts up (elapsed) / down (time left)", ["up", "down"]),
-    _T("cm", "show_return_timer", "return countdown after the quest"),
-    _T("tw", "timer_always", "show the timer even when no monster is present (quests only)"),
-    _C("ot", "stack_mode", "overlay stacking: game = only above the game window / always = on top of all", ["game", "always"]),
-]))
 SPECS = {c["key"]: c for _title, cmds in PAGES for c in cmds}
 
 
@@ -3417,6 +4198,8 @@ def _value(s, c):
         return "ON" if getattr(s, c["attr"]) else "off"
     if t == "action":
         return ""
+    if t == "startup":
+        return "ON" if startup_enabled() else "off"
     if t == "logall":
         n = int(bool(s.log)) + int(bool(s.log and s.trace_log)) + int(bool(s.hz_dump))
         return "ON" if n == 3 else ("off" if n == 0 else "partly")
@@ -3449,7 +4232,7 @@ def menu_text(s, page=0, status=""):
     page %= len(PAGES)
     lines = [""]
     if s.banner:
-        lines += [paint(BANNER, "cyan")]
+        lines += [paint(BANNER, "yellow")]
     lines += ["", f"  version {VERSION}", "  Type a key and press Enter. Numbers / colours: key + value, e.g.  f 12   tc gold   op 80",
               f"  Style in use: {s.style}  ('-' = the option does not exist in this style)", ""]
     if allmode:
@@ -3502,6 +4285,64 @@ def _apply_log(s, base_dir):
 _COLOR_RE = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})|[A-Za-z][A-Za-z0-9]*")
 
 
+RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "F5Overlay"
+
+
+def _startup_command():
+    if getattr(sys, "frozen", False):
+        return '"%s"' % sys.executable
+    return '"%s" "%s"' % (sys.executable, os.path.abspath(__file__))
+
+
+def startup_enabled():
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return bool(winreg.QueryValueEx(k, RUN_NAME)[0])
+    except OSError:
+        return False
+
+
+def set_startup(on):
+    """Adds / removes the Run entry of the current user (no admin rights needed). Returns a message."""
+    if os.name != "nt":
+        return "start with Windows is only available on Windows"
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, _startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        log.info("Windows startup %s: %s", "ON" if on else "off", _startup_command())
+        return "will start with Windows" if on else "will not start with Windows"
+    except OSError as e:
+        log.exception("startup entry failed")
+        return "could not change the startup entry: %s" % e
+
+
+def force_stop_game():
+    """Ends the game process (mhf.exe) with a hard kill; works on a frozen game too."""
+    log.warning("Force stop of %s requested from the menu", TARGET_PROC)
+    if os.name != "nt":
+        return "force stop of the game is only available on Windows"
+    try:
+        import subprocess
+        r = subprocess.run(["taskkill", "/F", "/T", "/IM", TARGET_PROC], capture_output=True, text=True,
+                           creationflags=0x08000000, timeout=15)
+    except Exception as e:
+        log.exception("taskkill failed")
+        return "could not run taskkill: %s" % e
+    out = (r.stdout or r.stderr or "").strip().splitlines()
+    log.info("taskkill result: %s", " | ".join(out))
+    return ("game stopped" if r.returncode == 0 else "not stopped: " + (out[0] if out else "taskkill returned %d" % r.returncode))
+
+
 def handle_command(line, s, reader=None, base_dir=".", ui=None):
     """Apply one typed command. Returns 'quit', or a message to print (may be empty).
     ui = {"page": n} is the menu page, changed by > < and the digits."""
@@ -3537,7 +4378,11 @@ def handle_command(line, s, reader=None, base_dir=".", ui=None):
         return f"unknown command '{line}'"
     t = c["type"]
     if t == "action":
+        if c.get("act") == "kill_game":
+            return force_stop_game()
         return start_game(s)
+    if t == "startup":
+        return set_startup(not startup_enabled())
     if t == "logall":
         on = not (s.log or s.trace_log or s.hz_dump)    # anything on -> everything off, otherwise everything on
         s.log, s.trace_log, s.hz_dump = on, on, on
@@ -3622,7 +4467,7 @@ def _show_menu(s, ui, reader):
     try:
         print(menu_text(s, ui["page"], status_line(reader, s)))
     except UnicodeEncodeError:                         # console cannot show the block characters
-        print(menu_text(s, ui["page"], status_line(reader, s)).replace(paint(BANNER, "cyan"), BANNER_PLAIN))
+        print(menu_text(s, ui["page"], status_line(reader, s)).replace(paint(BANNER, "yellow"), BANNER_PLAIN))
 
 
 def console_thread(s, reader, win, base_dir):
@@ -3632,7 +4477,20 @@ def console_thread(s, reader, win, base_dir):
     while True:
         try:
             line = input("> ")
-        except (EOFError, KeyboardInterrupt):
+        except (EOFError, RuntimeError, OSError) as e:
+            if not is_wine() or reader is None:
+                win.stop = True
+                return
+            log.info("No terminal input under Wine (%r): the menu is off, the overlay closes with the game", e)
+            seen = False
+            while not win.stop:                    # settings can still be edited in f5_overlay.ini
+                time.sleep(2.0)
+                if find_pids(TARGET_PROC):
+                    seen = True
+                elif seen:
+                    win.stop = True
+            return
+        except KeyboardInterrupt:
             win.stop = True
             return
         res = handle_command(line, s, reader, base_dir, ui)
@@ -3686,7 +4544,7 @@ def _console_loop(reader, monsters, count=None, once=False):
 
 def ensure_admin(args, settings):
     """Relaunch this script elevated (one UAC prompt). Returns True when the elevated copy was started."""
-    if os.name != "nt" or not settings.run_as_admin or any(a in args for a in ("--no-admin", "--elevated", "--demo")):
+    if os.name != "nt" or is_wine() or not settings.run_as_admin or any(a in args for a in ("--no-admin", "--elevated", "--demo")):
         return False
     try:
         if ctypes.windll.shell32.IsUserAnAdmin():
@@ -3742,7 +4600,9 @@ def main():
         return
     reader = Reader(table, settings.update_time, debug="--debug" in args)
     reader.settings = settings
+    reader.atlas = Atlas(reader, here, enabled="--no-atlas" not in args)
     reader.start()
+    threading.Thread(target=popup_watcher, args=(settings,), daemon=True, name="popups").start()
     if settings.autostart and "--no-launch" not in args:
         res = start_game(settings)
         if settings.show_messages:
@@ -5486,6 +6346,138 @@ def _pause():
         input("\nPress Enter to close...")
     except (EOFError, KeyboardInterrupt):
         pass
+
+
+# ----------------------------------------------------------------------------------------------
+# Monster data (one monster per line, key = monster id): status and flinch actions from the F5 mhfo.dll,
+# part and hit-zone names and stagger counts from the MHFZ Ferias English Project.
+# ----------------------------------------------------------------------------------------------
+MONSTER_DATA_JSON = r'''
+{"_about":"Generated from the Forward.5 mhfo.dll (status actions, flinch actions) and the MHFZ Ferias English Project (part and hit-zone names, stagger counts). Keys: monster id.",
+"monsters":{
+"1":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",150,0,0],["Left Wing",100,1,0],["Right Wing",100,1,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Neck",90,0,0],["Head",200,2,0],["Tail",140,0,0]],"trip":[5,16],"breakable":[1,2,6,7]},
+"2":{"actions":{"0,4":"sleep","4,5":"para"},"flinch":{"0":[0],"1":[0],"2":[2],"3":[6],"4":[0],"5":[0],"6":[1],"7":[2]},"zones":["Face","Head","Back/Tail","Neck","Chest","Wing","Belly/Leg"],"parts":[["Chest",300,1,0],["Back",180,0,0],["Leg",200,0,0],["Belly",200,0,0],["Head",250,0,0],["Face",500,1,0],["Tail",180,0,0],["Wing",240,10,0]],"trip":[],"breakable":[0,5,7]},
+"3":{"actions":{"0,8":"sleep","4,3":"para"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"4":{"actions":{"0,10":"sleep","4,3":"para"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"5":{"actions":{"0,10":"sleep","4,3":"para","4,5":"stun"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"6":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",130,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",100,0,0],["Right Leg",100,0,0],["Neck",100,0,0],["Head",80,2,0],["Tail",80,0,0]],"trip":[5,6],"breakable":[6]},
+"7":{"actions":{},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]},"zones":["Head","Neck","Shoulder","Weak Point/Body Inside","Back/Tail","Belly","Leg"],"parts":[["Head",400,1,0],["Armor",300,0,0],["Foreleg",600,0,0],["Hind Leg/Back",880,0,0],["Back Protrusion",300,3,0],["Left Shoulder",600,2,0],["Right Shoulder",600,2,0],["Chest/Belly",1200,0,0]],"trip":[],"breakable":[0,4,5,6]},
+"8":{"actions":{"0,5":"sleep","4,11":"para","4,21":"shock","4,23":"stun"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,20],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",150,2,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",170,0,0],["Right Leg",170,0,0],["Neck",80,0,0],["Head",100,0,0],["Tail",100,0,0]],"trip":[5,20],"breakable":[0]},
+"9":{"actions":{"0,12":"sleep","4,3":"para","4,4":"stun"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]}},
+"10":{"actions":{},"flinch":{}},
+"11":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",160,0,0],["Left Wing",100,1,0],["Right Wing",100,1,0],["Left Leg",160,0,0],["Right Leg",160,0,0],["Neck",100,0,0],["Head",180,2,0],["Tail",150,0,0]],"trip":[5,16],"breakable":[1,2,6,7]},
+"12":{"actions":{"0,8":"sleep","4,6":"para"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"13":{"actions":{"0,7":"sleep","4,6":"para","4,8":"stun"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"14":{"actions":{"0,20":"sleep","0,27":"tranq","4,11":"para","4,19":"shock","4,21":"stun"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2,7],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",220,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",200,0,0],["Right Leg",200,0,0],["Neck",100,0,0],["Head",300,1,0],["Tail",180,0,0]],"trip":[5,16],"breakable":[6,7]},
+"15":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,17":"shock","4,18":"stun","4,20":"stun","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[4],"4":[5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",200,2,0],["Left Wing",120,0,0],["Right Wing",120,0,0],["Left Leg",130,0,0],["Right Leg",130,0,0],["Neck",140,0,0],["Head",200,2,0],["Tail",90,0,0]],"trip":[4,5],"breakable":[0,6]},
+"16":{"actions":{"0,7":"sleep","4,6":"para","4,8":"stun"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"17":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,16":"stun","4,21":"shock","4,22":"stun"},"flinch":{"0":[15],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[0,15],"7":[15]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",240,0,0],["Left Wing",120,0,0],["Right Wing",120,0,0],["Left Leg",160,0,0],["Right Leg",160,0,0],["Head",120,0,0],["Belly",700,1,0],["Tail",200,0,0]],"trip":[5,6],"breakable":[6,7]},
+"18":{"actions":{},"flinch":{}},
+"19":{"actions":{"0,3":"sleep","4,2":"para"},"flinch":{"0":[3],"1":[3],"2":[3],"3":[3],"4":[3],"5":[3],"6":[3],"7":[3]}},
+"20":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",150,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",120,0,0],["Right Leg",120,0,0],["Neck",80,0,0],["Head",130,2,0],["Tail",80,0,0]],"trip":[5,6],"breakable":[6]},
+"21":{"actions":{"0,5":"sleep","0,12":"tranq","4,11":"para","4,14":"para","4,24":"shock","4,26":"stun","4,28":"stun","6,0":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,23],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",250,2,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",250,0,0],["Right Leg",250,0,0],["Neck",150,0,0],["Head",130,0,0],["Tail",180,0,0]],"trip":[5,23],"breakable":[0]},
+"22":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,16":"stun","4,21":"shock","4,22":"stun"},"flinch":{"0":[15],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[0,15],"7":[15]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",200,0,0],["Left Wing",130,0,0],["Right Wing",130,0,0],["Left Leg",100,0,0],["Right Leg",100,0,0],["Head",100,0,0],["Belly",300,1,0],["Tail",140,0,0]],"trip":[5,6],"breakable":[6,7]},
+"23":{"actions":{"0,12":"sleep","4,3":"para","4,4":"stun"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]}},
+"24":{"actions":{"0,3":"sleep","4,2":"para"},"flinch":{"0":[3],"1":[3],"2":[3],"3":[3],"4":[3],"5":[3],"6":[3],"7":[3]}},
+"25":{"actions":{"0,8":"sleep","4,6":"para"},"flinch":{"0":[4],"1":[4],"2":[4],"3":[4],"4":[4],"5":[4],"6":[4],"7":[4]}},
+"26":{"actions":{"0,20":"sleep","0,27":"tranq","4,11":"para","4,19":"shock","4,21":"stun"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2,7],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",120,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",150,0,0],["Right Leg",150,0,0],["Neck",100,0,0],["Head",250,2,0],["Tail",180,0,0]],"trip":[5,16],"breakable":[6,7]},
+"27":{"actions":{"0,7":"sleep","4,6":"para","4,7":"shock","4,8":"stun"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]},"zones":["Whole Body"],"parts":[["Whole Body",110,0,0]],"trip":[],"breakable":[]},
+"28":{"actions":{"0,7":"sleep","4,6":"para","4,7":"shock","4,8":"stun"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]},"zones":["Whole Body"],"parts":[["Whole Body",90,0,0]],"trip":[],"breakable":[]},
+"29":{"actions":{},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"30":{"actions":{"0,7":"sleep","4,6":"para","4,8":"stun"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"31":{"actions":{"0,7":"sleep","4,6":"para","4,7":"shock","4,8":"stun"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]},"zones":["Whole Body"],"parts":[["Whole Body",110,0,0]],"trip":[],"breakable":[]},
+"32":{"actions":{"0,10":"sleep","4,3":"para"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"33":{"actions":{"0,8":"sleep","4,3":"para"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]},"zones":["Head","Torso","Horn"],"parts":[["Whole Body",200,0,0]],"trip":[],"breakable":[]},
+"34":{"actions":{"0,5":"sleep","4,11":"para","4,21":"shock","4,23":"stun"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,20],"4":[1,5],"5":[2],"6":[2],"7":[0]}},
+"35":{"actions":{"0,7":"sleep","4,6":"para","4,8":"stun"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"36":{"actions":{"0,4":"sleep","4,5":"para"},"flinch":{"0":[0],"1":[0],"2":[2],"3":[6],"4":[0],"5":[0],"6":[1],"7":[2]},"zones":["Face","Head","Back/Tail","Neck","Chest","Wing","Belly/Leg"],"parts":[["Chest",300,1,0],["Back",180,0,0],["Leg",200,0,0],["Belly",200,0,0],["Head",250,0,0],["Face",500,1,0],["Tail",180,0,0],["Wing",240,10,0]],"trip":[],"breakable":[0,5,7]},
+"37":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",150,0,0],["Left Wing",100,1,0],["Right Wing",100,1,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Neck",90,0,0],["Head",200,2,0],["Tail",140,0,0]],"trip":[5,16],"breakable":[1,2,6,7]},
+"38":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",130,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",100,0,0],["Right Leg",100,0,0],["Neck",100,0,0],["Head",80,2,0],["Tail",80,0,0]],"trip":[5,6],"breakable":[6]},
+"39":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",150,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",120,0,0],["Right Leg",120,0,0],["Neck",80,0,0],["Head",130,0,0],["Tail",80,0,0]],"trip":[5,6],"breakable":[6]},
+"40":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",160,2,0],["Left Wing",150,2,0],["Right Wing",150,2,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Neck",100,0,0],["Head",200,2,0],["Tail",150,0,0]],"trip":[5,6],"breakable":[0,1,2,6,7]},
+"41":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",160,0,0],["Left Wing",100,1,0],["Right Wing",100,1,0],["Left Leg",160,0,0],["Right Leg",160,0,0],["Neck",100,0,0],["Head",180,2,0],["Tail",150,0,0]],"trip":[5,16],"breakable":[1,2,6,7]},
+"42":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",150,0,0],["Left Wing",100,1,0],["Right Wing",100,1,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Neck",90,0,0],["Head",200,2,0],["Tail",140,0,0]],"trip":[5,16],"breakable":[1,2,6,7]},
+"43":{"actions":{"0,20":"sleep","0,27":"tranq","4,11":"para","4,19":"shock","4,21":"stun"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2,7],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",220,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",200,0,0],["Right Leg",200,0,0],["Neck",100,0,0],["Head",300,1,0],["Tail",180,0,0]],"trip":[5,16],"breakable":[6,7]},
+"44":{"actions":{"0,20":"sleep","0,27":"tranq","4,11":"para","4,19":"shock","4,21":"stun"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2,7],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",120,0,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",150,0,0],["Right Leg",150,0,0],["Neck",100,0,0],["Head",250,2,0],["Tail",180,0,0]],"trip":[5,16],"breakable":[6,7]},
+"45":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,17":"shock","4,18":"stun","4,20":"stun","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[4],"4":[5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",200,2,0],["Left Wing",120,0,0],["Right Wing",120,0,0],["Left Leg",130,0,0],["Right Leg",130,0,0],["Neck",140,0,0],["Head",200,2,0],["Tail",90,0,0]],"trip":[4,5],"breakable":[0,6]},
+"46":{"actions":{"0,5":"sleep","0,12":"tranq","4,11":"para","4,14":"para","4,24":"shock","4,26":"stun","4,28":"stun","6,0":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,23],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",250,2,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",250,0,0],["Right Leg",250,0,0],["Neck",150,0,0],["Head",130,0,0],["Tail",180,0,0]],"trip":[5,23],"breakable":[0]},
+"47":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,16":"stun","4,21":"shock","4,22":"stun"},"flinch":{"0":[15],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[0,15],"7":[15]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",240,0,0],["Left Wing",120,0,0],["Right Wing",120,0,0],["Left Leg",160,0,0],["Right Leg",160,0,0],["Head",120,0,0],["Belly",700,1,0],["Tail",200,0,0]],"trip":[5,6],"breakable":[6,7]},
+"48":{"actions":{"0,8":"sleep","4,4":"para","4,8":"shock","4,10":"stun"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[2],"4":[3],"5":[1,15],"6":[1,16],"7":[0]},"zones":["Head","Torso","Shell","Leg","Pincer","Arm"],"parts":[["Head",150,0,0],["Torso",100,0,0],["Shell",200,1,0],["Left Leg",150,0,0],["Right Leg",150,0,0],["Left Claw",100,2,0],["Right Claw",100,2,0],["Arm",100,0,0],["Shell Break",200,2,0]],"trip":[],"breakable":[2,5,6,8]},
+"49":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",160,0,0],["Left Wing",100,1,0],["Right Wing",100,1,0],["Left Leg",160,0,0],["Right Leg",160,0,0],["Neck",100,0,0],["Head",180,2,0],["Tail",150,0,0]],"trip":[5,16],"breakable":[1,2,6,7]},
+"50":{"actions":{},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]},"zones":["Head","Neck","Shoulder","Weak Point/Body Inside","Back/Tail","Belly","Leg"],"parts":[["Head",400,1,0],["Armor",300,0,0],["Foreleg",600,0,0],["Hind Leg/Back",880,0,0],["Back Protrusion",300,3,0],["Left Shoulder",600,2,0],["Right Shoulder",600,2,0],["Chest/Belly",1200,0,0]],"trip":[],"breakable":[0,4,5,6]},
+"51":{"actions":{"0,5":"sleep","0,19":"sleep","0,37":"tranq","4,4":"para","4,9":"para","4,13":"stun","4,14":"stun","4,16":"shock","6,0":"tranq"},"flinch":{"0":[0,1],"1":[0,3],"2":[0,2],"3":[0,1],"4":[0,1],"5":[0,1],"6":[0,1],"7":[0,1]},"zones":["Head","Foreleg","Hind Leg","Torso","Tail"],"parts":[["Head",350,0,0],["Right Leg",150,0,0],["Left Leg",150,0,0],["Torso",160,0,0],["Tail",600,0,0],["",350,0,0]],"trip":[],"breakable":[4]},
+"52":{"actions":{"0,5":"sleep","0,19":"sleep","0,37":"tranq","4,4":"para","4,9":"para","4,13":"stun","4,14":"stun","4,16":"shock","6,0":"tranq"},"flinch":{"0":[0,18],"1":[0,1],"2":[0,2],"3":[0,3],"4":[0,1,22],"5":[0,1],"6":[0,1],"7":[0,1]},"zones":["Head","Foreleg","Hind Leg","Torso","Tail"],"parts":[["Head",200,0,0],["Right Leg",150,0,0],["Left Leg",150,0,0],["Torso",180,0,0],["Tail",140,0,0]],"trip":[],"breakable":[0,1,2]},
+"53":{"actions":{"0,5":"sleep","0,19":"sleep","0,37":"tranq","4,4":"para","4,9":"para","4,13":"stun","4,14":"stun","4,16":"shock","6,0":"tranq"},"flinch":{"0":[0,1],"1":[0,3],"2":[0,2],"3":[0,1],"4":[0,1],"5":[0,1],"6":[0,1],"7":[0,1]},"zones":["Head","Foreleg","Hind Leg","Torso","Tail"],"parts":[["Head",500,1,0],["Right Leg",350,0,0],["Left Leg",350,0,0],["Torso",300,0,0],["Tail",1000,0,0],["",1000,0,0]],"trip":[],"breakable":[0]},
+"54":{"actions":{"0,11":"sleep","0,21":"tranq","4,5":"para","4,12":"stun"},"flinch":{"0":[3],"1":[0],"2":[0],"3":[0,1],"4":[0,1],"5":[0],"6":[0,1],"7":[0,1]},"zones":["Head","Belly","Back","Tail","Foreleg","Hind Leg","Wing"],"parts":[["Head",150,0,0],["Torso",100,0,0],["Tail",180,0,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Wing",90,0,0],["-",200,0,0],["-",140,0,0]],"trip":[],"breakable":[0,2,5]},
+"55":{"actions":{},"flinch":{"0":[1],"1":[1],"2":[1],"3":[2],"4":[3],"5":[4],"6":[5],"7":[1]},"zones":["Head","Torso","Shell","Leg","Claw","Arm","Weak Point/Shell Inside"],"parts":[["Face",400,0,0],["Torso",800,0,0],["Shell",1000,2,0],["Left Foreleg",600,0,0],["Left Hind Leg",600,0,0],["Right Foreleg",600,0,0],["Right Hind Leg",600,0,0],["Claw",880,0,0]],"trip":[5],"breakable":[2,3]},
+"56":{"actions":{},"flinch":{"0":[3],"1":[3],"2":[3],"3":[3],"4":[3],"5":[3],"6":[3],"7":[3]}},
+"57":{"actions":{"0,9":"sleep","4,3":"para","4,5":"stun"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]}},
+"58":{"actions":{},"flinch":{"0":[9],"1":[9],"2":[9],"3":[9],"4":[9],"5":[9],"6":[9],"7":[9]},"zones":["Head","Back","Eye","Torso","Mouth Inside","Feeler","Tentacle"],"parts":[["Head",200,0,0],["Back",500,0,0],["Eye",200,0,0],["Torso",500,0,0],["Mouth Inside",150,0,0],["Feeler",200,0,0],["Tentacle",300,0,0],["触手破壊",300,8,0]],"trip":[],"breakable":[7]},
+"59":{"actions":{"0,20":"sleep","4,5":"stun","4,11":"para"},"flinch":{"0":[0,2],"1":[1,2],"2":[1,2],"3":[1,3],"4":[1,3],"5":[1,2],"6":[0,2],"7":[1,3]},"zones":["Head","Chest","Back","Right Leg","Left Leg/Belly","Wing","Tail"],"parts":[["Head",150,0,0],["Belly",200,0,0],["Back",200,0,0],["Foreleg",180,0,0],["Hind Leg",180,0,0],["Wing",90,0,0],["Tail",200,0,0],["-",140,0,0]],"trip":[],"breakable":[0,6]},
+"60":{"actions":{"0,11":"sleep","0,21":"tranq","4,5":"para","4,12":"stun"},"flinch":{"0":[3],"1":[0],"2":[0],"3":[0,1],"4":[0,1],"5":[0],"6":[0,1],"7":[0,1]},"zones":["Head","Belly","Back","Tail","Foreleg","Hind Leg","Wing"],"parts":[["Head",220,0,0],["Torso",100,0,0],["Tail",100,0,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Wing",90,0,0],["-",200,0,0],["-",140,0,0]],"trip":[],"breakable":[0,2,5]},
+"61":{"actions":{"0,5":"sleep","0,19":"sleep","0,37":"tranq","4,4":"para","4,9":"para","4,13":"stun","4,14":"stun","4,16":"shock","6,0":"tranq"},"flinch":{"0":[1],"1":[3],"2":[2],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]}},
+"62":{"actions":{"0,5":"sleep","0,19":"sleep","0,37":"tranq","4,4":"para","4,9":"para","4,13":"stun","4,14":"stun","4,16":"shock","6,0":"tranq"},"flinch":{"0":[0,1],"1":[0,1],"2":[0,2],"3":[0,3],"4":[0,1],"5":[0,1],"6":[0,1],"7":[0,1]}},
+"63":{"actions":{"4,3":"para"},"flinch":{}},
+"64":{"actions":{"0,11":"sleep","0,21":"tranq","4,5":"para","4,12":"stun"},"flinch":{"0":[3],"1":[0],"2":[0],"3":[0,1],"4":[0,1],"5":[0],"6":[0,1],"7":[0,1]},"zones":["Head","Belly","Back","Tail","Foreleg","Hind Leg","Wing"],"parts":[["Head",250,0,0],["Torso",160,0,0],["Tail",200,0,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Wing",90,0,0],["-",200,0,0],["-",140,0,0]],"trip":[],"breakable":[0,2,5]},
+"65":{"actions":{"0,11":"sleep","0,21":"tranq","4,5":"para","4,12":"stun"},"flinch":{"0":[3],"1":[0],"2":[0],"3":[0,1],"4":[0,1],"5":[0],"6":[0,1],"7":[0,1]},"zones":["Head","Belly","Back","Tail","Foreleg","Hind Leg","Wing"],"parts":[["Head",200,0,0],["Torso",100,0,0],["Tail",100,0,0],["Left Leg",180,0,0],["Right Leg",180,0,0],["Wing",90,0,0],["-",200,0,0],["-",140,0,0]],"trip":[],"breakable":[0,2,5]},
+"66":{"actions":{"0,8":"sleep","4,4":"para","4,10":"stun"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[2],"4":[3],"5":[1],"6":[1],"7":[0]}},
+"67":{"actions":{"0,8":"sleep","4,4":"para","4,8":"shock","4,10":"stun"},"flinch":{"0":[0],"1":[0],"2":[0,5],"3":[2],"4":[3],"5":[1,11],"6":[1,14],"7":[0]},"zones":["Head","Torso","Shell","Leg","Pincer","Arm"],"parts":[["Head",150,0,0],["Torso",150,0,0],["Shell",200,2,0],["Left Leg",200,0,0],["Right Leg",180,0,0],["Left Claw",150,1,0],["Right Claw",100,1,0],["Arm",100,0,0]],"trip":[],"breakable":[2,5,6]},
+"68":{"actions":{"0,11":"sleep","4,3":"para","4,4":"stun","4,5":"shock"},"flinch":{"0":[0,1],"1":[0,1],"2":[0,1],"3":[0,1],"4":[0,1],"5":[0,1],"6":[0,1],"7":[0,1]},"zones":["Head","Torso"],"parts":[["Whole Body",120,0,0]],"trip":[],"breakable":[]},
+"69":{"actions":{"0,8":"sleep","4,3":"para"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"70":{"actions":{"0,8":"sleep","4,6":"para"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"71":{"actions":{"0,4":"sleep","4,5":"para"},"flinch":{"0":[0],"1":[0],"2":[2],"3":[6],"4":[0],"5":[0],"6":[1],"7":[2]},"zones":["Face","Head","Back/Tail","Neck","Chest","Wing","Belly/Leg"],"parts":[["Chest",300,1,0],["Back",180,0,0],["Leg",200,0,0],["Belly",200,0,0],["Head",250,0,0],["Face",500,1,0],["Tail",180,0,0],["Wing",240,10,0]],"trip":[],"breakable":[0,5,7]},
+"72":{"actions":{},"flinch":{"0":[9],"1":[9],"2":[9],"3":[9],"4":[9],"5":[9],"6":[9],"7":[9]},"zones":["Head","Back","Eye","Torso","Mouth Inside","Feeler","Tentacle"],"parts":[["Head",200,0,0],["Back",500,0,0],["Eye",200,0,0],["Torso",500,0,0],["Mouth Inside",150,0,0],["Feeler",200,0,0],["Tentacle",300,0,0],["触手破壊",300,8,0]],"trip":[],"breakable":[7]},
+"73":{"actions":{"0,8":"sleep","4,4":"para","4,10":"stun"},"flinch":{"0":[0],"1":[0],"2":[0],"3":[2],"4":[3],"5":[1],"6":[1],"7":[0]}},
+"74":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[0,2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",200,0,0],["Left Wing",250,0,0],["Right Wing",250,0,0],["Left Leg",400,0,0],["Right Leg",400,0,0],["Neck",150,0,0],["Head",200,2,0],["Tail",150,0,0]],"trip":[5,6],"breakable":[6]},
+"75":{"actions":{"0,5":"sleep","0,12":"tranq","4,11":"para","4,14":"para","4,24":"shock","4,26":"stun","4,28":"stun","6,0":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,23],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",250,2,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",250,0,0],["Right Leg",250,0,0],["Neck",250,0,0],["Head",200,2,0],["Tail",180,0,0]],"trip":[5,23],"breakable":[0,6]},
+"76":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[1],"1":[0],"2":[0],"3":[0],"4":[1,6],"5":[1,6],"6":[1,5],"7":[1,5]},"zones":["Head","Neck","Belly","Back","Tail","Foreleg","Hind Leg"],"parts":[["Head",250,2,0],["Belly",350,0,0],["Neck/Back",250,0,0],["Tail",250,0,0],["Left Foreleg",350,1,0],["Left Hind Leg",200,0,0],["Right Foreleg",350,1,0],["Right Hind Leg",200,0,0]],"trip":[5,6],"breakable":[0,3,4,6]},
+"77":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[1],"1":[0],"2":[0],"3":[0],"4":[1,6],"5":[1,6],"6":[1,5],"7":[1,5]},"zones":["Head","Neck","Belly","Back","Tail","Foreleg","Hind Leg"],"parts":[["Head",600,2,0],["Belly",650,2,0],["Neck/Back",240,2,0],["Tail",400,0,0],["Left Foreleg",350,2,0],["Left Hind Leg",250,0,0],["Right Foreleg",350,2,0],["Right Hind Leg",250,0,0]],"trip":[5,6],"breakable":[0,1,2,3,4,6]},
+"78":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[0,2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",200,0,0],["Left Wing",250,0,0],["Right Wing",250,0,0],["Left Leg",400,0,0],["Right Leg",400,0,0],["Neck",150,0,0],["Head",200,0,0],["Tail",150,0,0]],"trip":[5,6],"breakable":[6]},
+"79":{"actions":{"0,5":"sleep","0,12":"tranq","4,11":"para","4,14":"para","4,24":"shock","4,26":"stun","4,28":"stun","6,0":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,23],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",250,2,0],["Left Wing",100,0,0],["Right Wing",100,0,0],["Left Leg",250,0,0],["Right Leg",250,0,0],["Neck",250,0,0],["Head",200,2,0],["Tail",180,0,0]],"trip":[5,23],"breakable":[0,6]},
+"80":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,5],"4":[1,16],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",300,2,1],["Left Wing",200,1,1],["Right Wing",200,1,1],["Left Leg",300,0,0],["Right Leg",300,0,0],["Neck/Back",250,2,1],["Head",200,2,1],["Tail",300,0,0]],"trip":[5,16],"breakable":[0,1,2,5,6,7]},
+"81":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,5],"4":[1,16],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",300,2,1],["Left Wing",200,1,1],["Right Wing",200,1,1],["Left Leg",300,0,0],["Right Leg",300,0,0],["Neck/Back",250,2,1],["Head",200,2,1],["Tail",300,0,0]],"trip":[5,16],"breakable":[0,1,2,5,6,7]},
+"82":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[0,2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",200,0,0],["Left Wing",250,0,0],["Right Wing",250,0,0],["Left Leg",450,0,0],["Right Leg",450,0,0],["Neck",150,0,0],["Head",200,0,0],["Tail",200,0,0]],"trip":[5,6],"breakable":[6]},
+"83":{"actions":{"4,10":"stun"},"flinch":{"0":[4],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0,12],"7":[0]},"zones":["Head","Right Claw","Left Claw","Leg","Torso","Tail","Crystal"],"parts":[["Head",250,1,0],["Right Claw",200,0,0],["Left Claw",200,0,0],["Leg",300,0,0],["Torso",350,0,0],["Tail",350,0,0],["Crystal",10,0,0],["",10,0,0]],"trip":[],"breakable":[0,5,6]},
+"84":{"actions":{"4,10":"stun"},"flinch":{"0":[4],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0,12],"7":[0]},"zones":["Head","Right Claw","Left Claw","Leg","Torso","Tail","Crystal"],"parts":[["Head",300,1,0],["Right Claw",200,0,0],["Left Claw",250,0,0],["Leg",600,0,0],["Torso",600,0,0],["Tail",600,0,0],["Crystal",5,0,0],["Tail Stump Crystal",5,0,0]],"trip":[],"breakable":[0,5,6,7]},
+"85":{"actions":{"0,27":"sleep","0,29":"sleep","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]},"zones":["Head","Torso","Wing","Talon","Leg","Subtail","Tail"],"parts":[["Head/Neck",300,0,0],["Torso",500,3,0],["Left Wing",250,1,0],["Right Wing",250,0,0],["Leg",600,0,0],["Left Subtail",300,2,0],["Right Subtail",300,0,0],["Tail",300,0,0]],"trip":[],"breakable":[0,1,2,3,5,6,7]},
+"86":{"actions":{},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"87":{"actions":{},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"88":{"actions":{},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"89":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1]},"zones":["Head","Torso","Wing","Leg","Tail"],"parts":[["Head",500,3,0],["Torso",600,2,0],["Left Wing",300,0,0],["Right Wing",300,0,0],["Left Leg",400,0,0],["Right Leg",400,0,0],["Tail",500,3,0]],"trip":[],"breakable":[0,1,6]},
+"90":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,5],"4":[1,16],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",500,2,1],["Left Wing",350,1,1],["Right Wing",350,1,1],["Left Leg",400,0,0],["Right Leg",400,0,0],["Neck/Back",400,2,1],["Head",350,2,1],["Tail",300,0,0]],"trip":[5,16],"breakable":[0,1,2,5,6,7]},
+"91":{"actions":{"0,17":"sleep","0,19":"tranq","4,4":"para","4,5":"stun","4,6":"shock"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1]},"zones":["Head","Back","Torso","Leg","Tail"],"parts":[["Head",350,3,0],["Back",300,3,0],["Torso",350,0,0],["Foreleg",400,0,0],["Hind Leg",400,0,0],["Tail",300,3,0]],"trip":[],"breakable":[0,1,5]},
+"92":{"actions":{"0,17":"sleep","0,19":"tranq","4,4":"para","4,5":"stun","4,6":"shock"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1]},"zones":["Head","Back","Torso","Leg","Tail"],"parts":[["Head",350,3,0],["Back",300,3,0],["Torso",350,0,0],["Foreleg",400,0,0],["Hind Leg",400,0,0],["Tail",300,3,0]],"trip":[],"breakable":[0,1,5]},
+"93":{"actions":{},"flinch":{},"zones":["Fang","Head","Throat","Belly","Back","Tail","Tail"],"parts":[["Fang",1000,0,0],["Head",1000,3,0],["Throat",2000,0,0],["Belly",3000,0,0],["Back",2000,3,0],["Tail",4000,3,0],["Fang",160002560033600,0,0],["Head",320005120067200,0,0],["Throat",67200,0,0],["Tail",67200,0,0],["Back 1",204800,0,0],["Back 2",16000,0,0]],"trip":[],"breakable":[1,4,5,7,9,10,11]},
+"94":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]},"zones":["Head","Foreleg","Hind Leg","Belly","Back","Tail","Tail Tip"],"parts":[["Head",600,2,1],["Right Claw",700,2,1],["Left Claw",700,2,1],["Hind Leg",600,0,0],["Belly",1500,0,0],["Back",1000,2,1],["Tail",2000,0,0],["Tail Tip",600,2,1]],"trip":[],"breakable":[0,1,2,5,7]},
+"95":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]},"zones":["Head","Torso","Wing","Talon","Leg","Subtail","Tail"],"parts":[["Head/Neck",1200,2,0],["Torso",800,2,0],["Left Wing",500,1,0],["Right Wing",500,0,0],["Leg",800,0,0],["Left Subtail",1000,2,0],["Right Subtail",1000,0,0],["Tail",600,0,0]],"trip":[],"breakable":[0,1,2,5,7]},
+"96":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[2],"1":[3],"2":[3],"3":[1],"4":[1],"5":[1],"6":[1]},"zones":["Head/Neck","Wing","Wing Tip/Tail Tip","Belly","Back","Tail","Leg"],"parts":[["Head",600,4,0],["Left Wing",300,2,0],["Right Wing",300,2,0],["Belly",1100,3,0],["Back",400,2,0],["Tail",350,3,0],["Leg",600,0,0]],"trip":[],"breakable":[0,1,2,3,4,5]},
+"97":{"actions":{"0,8":"sleep","4,6":"para"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"98":{"actions":{"0,8":"sleep","4,3":"para"},"flinch":{"0":[2],"1":[2],"2":[2],"3":[2],"4":[2],"5":[2],"6":[2],"7":[2]}},
+"99":{"actions":{"0,11":"sleep","0,21":"tranq","4,5":"para","4,12":"stun"},"flinch":{"0":[3],"1":[0],"2":[0],"3":[0,1],"4":[0,1],"5":[0],"6":[0,1],"7":[0,1]},"zones":["Head","Belly","Back","Tail","Foreleg","Hind Leg","Wing"],"parts":[["Head",500,2,0],["Torso",400,0,0],["Tail",500,0,0],["Left Leg",300,0,0],["Right Leg",300,0,0],["Wing",800,2,0],["-",200,0,0],["-",140,0,0]],"trip":[],"breakable":[0,2,5]},
+"100":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,16],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",300,0,0],["Left Wing",200,1,0],["Right Wing",200,1,0],["Left Leg",250,0,0],["Right Leg",250,0,0],["Neck",200,0,0],["Head",300,2,0],["Tail",280,0,0]],"trip":[5,16],"breakable":[1,2,6,7]},
+"101":{"actions":{"0,5":"sleep","0,16":"tranq","0,19":"sleep","4,4":"para","4,9":"para","4,13":"stun","4,14":"stun","4,16":"shock","6,0":"tranq"},"flinch":{"0":[1],"1":[1],"2":[20,31],"3":[20,31],"4":[0,2],"5":[0,3],"6":[1],"7":[1]},"zones":["Head","Arm","Leg","Torso","Tail"],"parts":[["Head",100,0,0],["Torso",140,0,0],["Left Arm",100,0,0],["Right Arm",100,0,0],["Left Leg",120,0,0],["Right Leg",120,0,0],["Tail",100,0,0]],"trip":[],"breakable":[0,2,3,6]},
+"102":{"actions":{"4,13":"stun"},"flinch":{"0":[28],"1":[28],"2":[28],"3":[28],"4":[28],"5":[28],"6":[28],"7":[28]}},
+"103":{"actions":{"0,9":"sleep","4,5":"stun","4,6":"para","4,7":"shock"},"flinch":{"0":[0,1],"1":[1,8],"2":[1,8],"3":[1,2],"4":[1,2],"5":[1,3],"6":[1,3],"7":[1,9]},"zones":["Head","Torso","Leg","Right Claw","Left Claw","Tail"],"parts":[["Torso",400,2,0],["Left Claw",120,0,0],["Right Claw",120,0,0],["Left Foreleg",60,0,0],["Left Hind Leg",50,0,0],["Right Foreleg",60,0,0],["Right Hind Leg",50,0,0],["Tail",50,0,0]],"trip":[],"breakable":[0]},
+"104":{"actions":{"0,11":"sleep","4,3":"para","4,4":"stun","4,5":"shock","4,23":"para","4,25":"sleep","4,27":"stun","6,2":"tranq"},"flinch":{"0":[10],"1":[12,14],"2":[13,15],"3":[13,15],"4":[12,14],"5":[11,16],"6":[11,16],"7":[17,18]},"zones":["Head","Right Leg","Left Leg","Hand","Torso","Tail","Back Spines"],"parts":[["Head",300,1,0],["Right Leg",300,0,0],["Left Leg",300,0,0],["Right Hand",300,0,0],["Left Hand",300,0,0],["Torso",300,0,0],["？",300,0,0],["Tail",600,1,0]],"trip":[12,13,14,15],"breakable":[0,7]},
+"105":{"actions":{"0,18":"sleep","0,20":"tranq","0,22":"sleep","4,11":"para","4,12":"stun","4,16":"para","4,18":"stun","4,22":"shock","6,0":"tranq"},"flinch":{"0":[0,1],"1":[0,1],"2":[0,2],"3":[0,2],"4":[0,3],"5":[0,3],"6":[0,1],"7":[0,1]},"zones":["Head","Neck","Belly","Foreleg","Hind Leg","Back","Tail"],"parts":[["Head",400,0,0],["Belly",700,0,0],["Left Foreleg",500,2,0],["Right Foreleg",500,2,0],["Left Hind Leg",500,2,0],["Right Hind Leg",500,2,0],["Back",600,2,0],["Tail",200,2,0]],"trip":[],"breakable":[0,2,3,4,5,6,7]},
+"106":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[0,1],"1":[0,1],"2":[1,6],"3":[1,5],"4":[0,1],"5":[0,1],"6":[0,1],"7":[0,1]},"zones":["Head","Neck","Belly","Back","Tail","Foreleg","Hind Leg"],"parts":[["Left Foreleg",1100,2,0],["Right Foreleg",1100,2,0],["Left Hind Leg",700,0,0],["Right Hind Leg",700,0,0],["Back",1000,2,0],["Tail",800,0,0],["Belly",2200,0,0],["Head",1800,0,0]],"trip":[5,6],"breakable":[0,1,4,5,7]},
+"107":{"actions":{"0,11":"sleep","0,21":"tranq","4,5":"para","4,12":"stun"},"flinch":{"0":[3],"1":[0],"2":[0],"3":[0,1],"4":[0,1],"5":[0],"6":[0,1],"7":[0,1]}},
+"108":{"actions":{"0,11":"sleep","0,21":"tranq","4,5":"para","4,12":"stun"},"flinch":{"0":[3],"1":[0],"2":[0],"3":[0,1],"4":[0,1],"5":[0],"6":[0,1],"7":[0,1]}},
+"109":{"actions":{"0,18":"sleep","0,20":"tranq","0,22":"sleep","4,11":"para","4,12":"stun","4,16":"para","4,18":"stun","4,22":"shock","6,0":"tranq"},"flinch":{"0":[0,4],"1":[0,1],"2":[0,1],"3":[0,1],"4":[0,1],"5":[0,3],"6":[0,1],"7":[0,1]}},
+"110":{"actions":{"0,18":"sleep","0,20":"tranq","0,22":"sleep","4,11":"para","4,12":"stun","4,16":"para","4,18":"stun","4,22":"shock","6,0":"tranq"},"flinch":{"0":[5],"1":[0,1],"2":[0,3],"3":[0,2],"4":[0,1],"5":[0,1]}},
+"111":{"actions":{"0,17":"sleep","0,19":"tranq","4,4":"para","4,5":"stun","4,6":"shock"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1]}},
+"112":{"actions":{"0,11":"sleep","4,3":"para","4,4":"stun","4,5":"shock","4,23":"para","4,25":"sleep","4,27":"stun","6,2":"tranq"},"flinch":{"0":[10],"1":[12,14],"2":[13,15],"3":[30],"4":[12,14],"5":[11,16],"6":[11,16],"7":[17,18]}},
+"113":{"actions":{"0,15":"sleep","0,17":"tranq","0,19":"sleep","4,11":"para","4,14":"para","4,20":"stun","4,21":"stun","4,23":"shock","6,4":"tranq"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1,5],"4":[1],"5":[1],"6":[1],"7":[1]}},
+"114":{"actions":{"0,20":"sleep","0,27":"tranq","0,29":"sleep","4,11":"para","4,14":"para","4,21":"stun","4,22":"stun","4,24":"shock","6,4":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,6],"4":[1,5],"5":[2],"6":[0,2],"7":[0]}},
+"115":{"actions":{"0,11":"sleep","0,15":"sleep","4,4":"para","4,7":"stun","4,8":"para","4,13":"stun","4,16":"shock","6,0":"tranq"},"flinch":{"0":[0,1],"1":[0,1],"2":[0,2],"3":[0,3],"4":[0,1],"5":[0,2],"6":[0,3],"7":[0,1]}},
+"116":{"actions":{"0,18":"sleep","0,20":"tranq","0,22":"sleep","4,11":"para","4,12":"stun","4,16":"para","4,18":"stun","4,22":"shock","6,0":"tranq"},"flinch":{"0":[0,1],"1":[0,1],"2":[0,2],"3":[0,2],"4":[0,3],"5":[0,1]}},
+"117":{"actions":{"0,11":"sleep","4,4":"para"},"flinch":{"0":[1],"1":[1],"2":[1],"3":[1],"4":[1],"5":[1],"6":[1],"7":[1]}},
+"118":{"actions":{},"flinch":{"0":[0],"1":[0],"2":[0],"3":[0],"4":[0],"5":[0],"6":[0],"7":[0]}},
+"119":{"actions":{"0,5":"sleep","0,12":"tranq","4,11":"para","4,14":"para","4,24":"shock","4,26":"stun","4,28":"stun","6,0":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,23],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",500,2,0],["Left Wing",400,0,0],["Right Wing",400,0,0],["Left Leg",500,0,0],["Right Leg",500,0,0],["Neck",500,0,0],["Head",400,2,0],["Tail",350,0,0]],"trip":[5,23],"breakable":[0,6]},
+"120":{"actions":{"0,5":"sleep","0,12":"tranq","4,11":"para","4,14":"para","4,24":"shock","4,26":"stun","4,28":"stun","6,0":"tranq"},"flinch":{"0":[0],"1":[3],"2":[3],"3":[1,23],"4":[1,5],"5":[2],"6":[2],"7":[0]},"zones":["Head","Neck","Back","Belly","Tail","Wing","Leg"],"parts":[["Torso",500,2,0],["Left Wing",400,0,0],["Right Wing",400,0,0],["Left Leg",500,0,0],["Right Leg",500,0,0],["Neck",500,0,0],["Head",400,2,0],["Tail",350,0,0]],"trip":[5,23],"breakable":[0,6]},
+"149":{"zones":["Fang","Head","Throat","Belly","Back","Tail","Tail"],"parts":[["Fang",1500,0,0],["Head",1000,0,0],["Throat",2000,0,0],["Belly",3000,0,0],["Back",2000,0,0],["Tail",2500,0,0],["",2500,0,0],["",2500,0,0],["Fang",0,0,0],["Head",0,0,0],["Throat",0,0,0],["Tail",0,0,0],["Back 1",0,0,0],["Back 2",0,0,0]],"trip":[],"breakable":[]}
+}}
+'''
 
 
 if __name__ == "__main__":
