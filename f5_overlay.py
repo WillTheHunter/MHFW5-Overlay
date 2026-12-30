@@ -88,7 +88,8 @@ STATUS_DEFS = [   # key, label, threshold offset, current offset, colour
 # gets STATE838 lines so more rows can be added here.
 # seen in hunt logs (the Hypnoc's falls last about 7.3 - 7.9 s, not the 4.9 s of the one animation); the other two Hypnocs
 # share the skeleton and are assumed to behave the same
-TRIP_SEEN = {(74, 0x504): 7.9, (74, 0x604): 7.9, (78, 0x504): 7.9, (78, 0x604): 7.9, (82, 0x504): 7.9, (82, 0x604): 7.9}
+TRIP_SEEN = {(74, 0x504): 7.9, (74, 0x604): 7.9, (78, 0x504): 7.9, (78, 0x604): 7.9, (82, 0x504): 7.9, (82, 0x604): 7.9,
+             (106, 0x604): 9.94, (58, 0x304): 3.52, (58, 0x4): 4.49}
 TRIP_TAIL = 1.7        # seconds between the end of the +0x8 count-up and the end of the trip animation (measured: 1.6-2.0)
 TRIP_STATES = {(37, 0x504): 8.0, (37, 0x1004): 8.0,
                # measured in the atlas log of 2026-12-22 (time the animation state lasted, full trips only):
@@ -108,6 +109,7 @@ for _k, _v in FIXED_TRIPS.items():
 STATUS_SECONDS = {(22, "sleep"): 65.6, (85, "stun"): 8.6}
 STUN_BY_BUILDUP = {85}      # monsters whose stun cannot be read from the +0x8 hold counter
 OFF_PART_HP, PART_SLOTS = 0x358, 24     # part health: i16 at +0x358 + 8 * part index (Relial monster viewer, G1)
+SEVER_SLOT = 8
 OFF_POISON_DUR, OFF_ATK, OFF_DEF = 0x890, 0x898, 0x89C
 # Found by reading mhfo.dll (sleep / para application code): byte at +0x893 holds the state flags of the monster:
 # 0x01 tranquilized, 0x02 asleep, 0x08 paralysed (set when the build-up reaches its threshold, cleared when it ends).
@@ -124,7 +126,7 @@ TIMER_REMAIN_RVA = 0x54ECA20       # frames left; the quest limit (u32, frames) 
 TIMER_ELAPSED_RVA = 0x4B31A78      # frames since the quest started (the same value !timer prints as (1658f))
 # Quest-end return countdown (60 s or less): found as a value that mirrors the quest time during the quest and
 # then jumps to 1800 frames and counts down. A heap object whose pointer sits at a fixed place in mhfo.dll.
-VERSION = "v1.5"
+VERSION = "v1.5.1"
 HUD_PTR_RVA, HUD_TIMER_OFF = 0x546C58C, 0x538     # confirmed with f5_timer_finder.py --return: [mhfo+0x546C58C]+0x538 counts 1800 -> 0
 RETURN_MAX_FRAMES = 5400            # 3 minutes: bigger values are not a return countdown
 # The game's quest state object (mhfo.dll, the quest state machine at +0x3F07B0): byte 0 = phase (1 = quest), byte 1 =
@@ -637,6 +639,8 @@ SCHEMA = [
      "A log file helps when something does not work. Off by default; also switchable with 'i' in the menu"),
     ("Debug", "log", "log", "false", "bool", "write the log file"),
     ("Debug", "log_file", "log_file", "f5_overlay.log", "str", "relative paths are next to f5_overlay.py"),
+    ("Debug", "data_files", "data_files", "false", "bool",
+     "research / learning files: f5_atlas.log, f5_chains.json, f5_trip_lengths.json, f5_part_names.json (off = none written)"),
     ("Debug", "trace_log", "trace_log", "false", "bool",
      "with the log on, also write the trace file (f5_overlay_trace.log): the normal log plus EVERY change of every "
      "monster field, status build-ups and hits, and the search for the return counter. Big, but it is what is needed "
@@ -847,7 +851,14 @@ def part_items(m, keep_hp=False):
             if not n:
                 continue            # an unnamed table slot that was never staggered: nothing to show
             name = "Part %d" % (i + 1)
-        if need and n >= need and keep_hp:      # broken: health and the running stagger count, for staggering
+        cut = name == "Tail" and i in md.get("breakable", ()) and m.get("severed")
+        if cut:                                 # cut off: no longer a part to aim for (the stagger count goes on)
+            if keep_hp:
+                hp_ = " %d" % v if 0 < v < 30000 else ""
+                out.append(("%s%s (x%d)" % (name, hp_, n), "#ffffff"))
+            else:
+                out.append(("%s CUT" % name, "#ff9a9a"))
+        elif need and n >= need and keep_hp:    # broken: health and the running stagger count, for staggering
             hp_ = " %d" % v if 0 < v < 30000 else ""
             out.append(("%s%s (x%d)" % (name, hp_, n), "#ffffff"))
         elif need and n >= need:
@@ -1949,7 +1960,7 @@ def atlas_value_scan(mem, vals, exclude, np, span=64, max_hits=12):
 class Atlas(threading.Thread):
     def __init__(self, reader, here, enabled=True):
         super().__init__(daemon=True, name="atlas")
-        self.r, self.enabled = reader, enabled
+        self.r, self._allow = reader, enabled
         self.path, self.dbpath = os.path.join(here, ATLAS_LOG), os.path.join(here, ATLAS_DB)
         self.q, self._lk = queue.Queue(), threading.Lock()
         self.done, self._last_job = {}, 0.0
@@ -1963,9 +1974,13 @@ class Atlas(threading.Thread):
             self.np = numpy
         except ImportError:
             self.np = None
-        if enabled:
-            self.put("start", version=VERSION, numpy=self.np is not None, db={k: len(v) for k, v in self.db.items()})
-            log.addHandler(_AtlasLogHandler(self))
+        self.put("start", version=VERSION, numpy=self.np is not None, db={k: len(v) for k, v in self.db.items()})
+        log.addHandler(_AtlasLogHandler(self))        # put() drops everything while data_files is off
+
+    @property
+    def enabled(self):
+        """follows the data_files setting live; --no-atlas forces it off"""
+        return bool(self._allow and getattr(self.r.settings, "data_files", False))
 
     # ---- log file
     def put(self, kind, **kw):
@@ -2086,6 +2101,8 @@ class Atlas(threading.Thread):
     def run(self):
         while True:
             name, targets, kw = self.q.get()
+            if not self.enabled:
+                continue
             if name == "spawn_scan":
                 try:
                     t0 = time.time()
@@ -2366,6 +2383,9 @@ class Reader(threading.Thread):
             mon["act_id"], mon["act_grp"] = blk[0x14], blk[0x15]
             mon["c1f"] = blk[0xC1F]
             mon["stag"] = tuple(blk[0x35A + 8 * i] for i in range(10))
+            # sever gauge = part slot 8: the game feeds it the cutting hits on the tail; when it runs out the game leaves
+            # its health at exactly 1 and stops feeding it (mhfo.dll part damage routine) - the tail is off
+            mon["severed"] = blk[OFF_PART_HP - 4 + 8 * SEVER_SLOT] != 0 and struct.unpack_from("<h", blk, OFF_PART_HP + 8 * SEVER_SLOT)[0] == 1
             mon["enraged"] = blk[0xA96] != 0
             a90, a92 = struct.unpack_from("<HH", blk, 0xA90)
             mon["rage"] = (a92, a90) if 0 < a90 < 30000 and a92 < 30000 else None
@@ -2400,7 +2420,8 @@ class Reader(threading.Thread):
         t = self.__dict__.get("_trips_known")
         if t is None:
             t = self._trips_known = {"%d,%d" % k: v for k, v in TRIP_STATES.items()}
-            t.update({"%d,%d" % k: v for k, v in TRIP_SEEN.items()})
+            for k, v in TRIP_SEEN.items():
+                t["%d,%d" % k] = max(v, t.get("%d,%d" % k, 0.0))
             try:
                 with open(self._trip_path(), encoding="utf-8") as f:
                     for name, v in json.load(f).items():      # the longest length wins: a short one was a cut-off fall
@@ -2472,11 +2493,12 @@ class Reader(threading.Thread):
                     name = "%d,%d" % (m["id"], tr["state"])
                     tab[name] = max(round(dur, 2), tab.get(name, 0.0))   # a hit can cut a fall short: keep the longest
                     log.info("TRIP END slot %d id %d state 0x%X after %.2f s", k[0], k[1], tr["state"], dur)
-                    try:
-                        with open(self._trip_path(), "w", encoding="utf-8") as f:
-                            json.dump(tab, f, indent=1)
-                    except OSError:
-                        log.exception("Could not save the trip lengths")
+                    if getattr(self.settings, "data_files", False):     # else the length is remembered until exit only
+                        try:
+                            with open(self._trip_path(), "w", encoding="utf-8") as f:
+                                json.dump(tab, f, indent=1)
+                        except OSError:
+                            log.exception("Could not save the trip lengths")
                 tr = None
             if tr is None and (is_trip or (counting and h8 <= 30 and kind is None)):
                 tr = trips[k] = {"state": state, "t0": now, "count": False}
@@ -3765,7 +3787,7 @@ class OverlayWindow:
                     pm[p] = named
                     added = True
             labels[p] = pm[p]
-        if added or getattr(self, "_pn_new", False) or not os.path.exists(path):
+        if self.s.data_files and (added or getattr(self, "_pn_new", False) or not os.path.exists(path)):
             self._pn_new = False
             try:
                 with open(path, "w", encoding="utf-8") as f:
@@ -4183,6 +4205,7 @@ PAGES = [
         _T("ad", "run_as_admin", "ask for Administrator when started (next start)"),
         {"key": "la", "type": "logall", "attr": "", "label": "ALL logs on / off at once (normal log + trace file + hit-zone research dump)"},
         _T("i", "log", "normal log file (f5_overlay.log): small, enough for most problems"),
+        _T("df", "data_files", "write data files (atlas log, chains, trip lengths, part names)"),
         _T("tr", "trace_log", "trace file with EVERY monster field change (f5_overlay_trace.log, big: ~10 MB per hunt)"),
         _T("df", "diag_fields", "read the extra monster fields the trace file needs (only used while the trace is on)"),
         _C("lv", "log_level", "log detail: info / debug (debug also logs every change of the monster list)", ["info", "debug"]),

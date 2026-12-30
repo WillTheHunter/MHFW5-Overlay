@@ -1,6 +1,6 @@
 # F5 HP / Size overlay
 
-**Version 1.5**
+**Version 1.5.1**
 
 An HP, size and hunt-information overlay for **Monster Hunter Frontier Forward.5 (F5)**, written in Python. It only reads the game's memory and draws its own window on top of the game. No game files are changed.
 
@@ -24,7 +24,7 @@ It also shows the quest timer and the return countdown, has two visual styles an
 
 ## Contents
 
-1. [What is new in 1.5](#what-is-new-in-15)
+1. [What is new in 1.5](#what-is-new-in-15) (and 1.5.1)
 2. [Requirements](#requirements)
 3. [Start](#start)
 4. [Building the executable](#building-the-executable)
@@ -40,6 +40,12 @@ It also shows the quest timer and the return countdown, has two visual styles an
 14. [Credits and acknowledgements](#credits--acknowledgements)
 
 ## What is new in 1.5
+
+**1.5.1**
+- A cut-off tail now turns white (`Tail (x1)` with `bk` on, `Tail CUT` with it off).
+- The data files (atlas log, chains, trip lengths, part names) are no longer written unless you turn on `data_files` (`df`). With logs off, only `f5_overlay.ini` is written.
+
+**1.5**
 
 - Game values are read from the game's own scrambled pointers and quest state, so the overlay no longer flickers, shows junk monsters in town or wrong maximum HP.
 - Hit-zone table, break-part names and health, and status, trap, flash and trip timers.
@@ -97,9 +103,9 @@ This has **not been tested** under Wine or Proton yet. If Proton gives no keyboa
 
 **Rage.** `Rage 120/300 (40%)` while the monster is calm, `Enrage 45s` while it is enraged.
 
-**Trips and falls.** `Trip 7s` is the time left, rounded up. The lengths come from the animations and from measured hunts, and the overlay keeps the longest length it has seen for each fall (`f5_trip_lengths.json`). Not every fall is known. Some air knockdowns depend on height and have no fixed length. A fall that is not known at all counts up (`Trip +3s`).
+**Trips and falls.** `Trip 7s` is the time left, rounded up. The lengths come from the animations and from measured hunts, and the overlay keeps the longest length it has seen for each fall (until you close it, or in `f5_trip_lengths.json` with `data_files` on). Not every fall is known. Some air knockdowns depend on height and have no fixed length. A fall that is not known at all counts up (`Trip +3s`).
 
-**Parts.** `Head 200 (1/2)` is part health and staggers done / needed for the break. `(x3)` is a stagger count on a part that does not break. Light blue parts can be broken or cut off. A broken part shows `BROKEN`, or with `bk` on keeps its health and count (`Head 150 (x3)`). Parts that the source data does not name are hidden until they are staggered.
+**Parts.** `Head 200 (1/2)` is part health and staggers done / needed for the break. `(x3)` is a stagger count on a part that does not break. Light blue parts can be broken or cut off. A broken part shows `BROKEN` and a cut-off tail `CUT`, or with `bk` on keeps its health and count (`Head 150 (x3)`). Parts that the source data does not name are hidden until they are staggered.
 
 **Hit-zone table** (`ht`). Part, hit zone, part health and the damage values, in its own window. Orange means a value changed since the start of the quest (for example on enrage), red means the part is broken. With several monsters the tables are placed side by side when they do not fit in one column.
 
@@ -209,6 +215,7 @@ Type a key and press Enter. Numbers, colours and texts are the key followed by t
 | Key | Option |
 |---|---|
 | `sb` | break-part health with part names |
+| `df` | write data files (atlas log, chains, trip lengths, part names) |
 | `bk` | broken parts keep health + stagger count instead of BROKEN |
 | `ht` | hit-zone table of the large monsters (own window; orange = values changed, red = part broken) |
 | `hx` | table window position X in % of the game window (100 = right) |
@@ -439,10 +446,11 @@ The overlay writes these next to the ini:
 
 | File | Content |
 |---|---|
-| `f5_trip_lengths.json` | learned fall lengths |
-| `f5_part_names.json` | part names of the hit-zone table; edit a name to rename it |
+| `f5_trip_lengths.json` | learned fall lengths (only with `data_files` on) |
+| `f5_part_names.json` | part names of the hit-zone table; edit a name to rename it (created only with `data_files` on) |
 | `f5_chains.json` | pointer paths found while running |
-| `f5_overlay.log`, `f5_atlas.log` | written when logging is on (`i`) |
+| `f5_overlay.log` | written when logging is on (`i`) |
+| `f5_atlas.log`, `f5_chains.json` | written only with `data_files` on (`df`) |
 
 To report a problem, turn the log on with `i`, reproduce it and send `f5_overlay.log`. Check the log before sharing it: it contains your folder paths and the name typed into the launcher.
 
